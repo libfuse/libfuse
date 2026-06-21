@@ -262,6 +262,17 @@ FUSE_3.19 {
 
 		fuse_session_loop_319;
 		fuse_loop_319;
+
+		# Only for application-owned io_uring rings
+		fuse_uring_use_app_rings;
+		fuse_get_session_exit_fd;
+		fuse_app_uring_get_entry;
+		fuse_app_uring_get_entry_size;
+		fuse_app_uring_register_entry;
+		fuse_app_uring_get_nr_queues;
+		fuse_app_uring_get_ring_flags;
+		fuse_app_uring_prepare_queue;
+		fuse_app_uring_process_cqe;
 } FUSE_3.18;
 
 # Local Variables:

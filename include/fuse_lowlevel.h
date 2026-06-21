@@ -2570,11 +2570,26 @@ bool fuse_req_is_uring(fuse_req_t req);
  * @param req the request
  * @param payload pointer to the payload
  * @param payload_sz size of the payload
- * @param mr  memory registration handle, currently unused
- * @return 0 on success, -errno on failure
+ * @param mem_handle receives the handle from alloc_payload_mem of
+ *        struct fuse_uring_app_ops, NULL without that hook; may be NULL
+ * @return 0 on success;
+ *         -EINVAL when @p req did not come through io-uring;
+ *         -ENOTSUP when libfuse is built without io-uring
  */
 int fuse_req_get_payload(fuse_req_t req, char **payload, size_t *payload_sz,
-			 void **mr);
+			 void **mem_handle);
+
+/**
+ * Get the ring entry that a request arrived on.
+ *
+ * It is the address the application passed to
+ * fuse_app_uring_register_entry(). The application can get its own struct
+ * around it with container_of().
+ *
+ * @param req the request passed to the handler
+ * @return the entry, NULL if the request arrived through /dev/fuse
+ */
+struct fuse_ring_ent *fuse_app_uring_get_entry(fuse_req_t req);
 
 #ifdef __cplusplus
 }
