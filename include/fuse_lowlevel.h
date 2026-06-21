@@ -2570,11 +2570,37 @@ bool fuse_req_is_uring(fuse_req_t req);
  * @param req the request
  * @param payload pointer to the payload
  * @param payload_sz size of the payload
- * @param mr  memory registration handle, currently unused
- * @return 0 on success, -errno on failure
+ * @param mem_handle receives the handle from alloc_payload_mem of
+ *        struct fuse_uring_app_ops, NULL without that hook; may be NULL
+ * @return 0 on success;
+ *         -EINVAL when @p req did not come through io-uring;
+ *         -ENODATA for a zero-copy request;
+ *         -ENOTSUP when libfuse is built without io-uring
  */
 int fuse_req_get_payload(fuse_req_t req, char **payload, size_t *payload_sz,
-			 void **mr);
+			 void **mem_handle);
+
+/**
+ * Get the fixed buffer index of a zero-copy read or write.
+ *
+ * Use the slot until the reply. For reads, reply with
+ * fuse_reply_buf(req, NULL, bytes_read). For writes, ignore the
+ * payload pointer and reply with fuse_reply_write().
+ *
+ * @param req the request
+ * @return the fixed buffer index, -1 for a copied request
+ */
+int fuse_req_get_zero_copy_index(fuse_req_t req);
+
+/**
+ * Get the pointer registered for this io_uring entry.
+ *
+ * @param req the request
+ * @return the entry_userdata of fuse_uring_register_entry(), NULL if the
+ *         request came through /dev/fuse or the application supplied no
+ *         pointer
+ */
+void *fuse_req_get_entry_userdata(fuse_req_t req);
 
 #ifdef __cplusplus
 }

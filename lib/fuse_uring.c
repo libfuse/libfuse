@@ -38,6 +38,7 @@
 
 #define FUSE_URING_DRAIN_POLL_US	10000
 #define FUSE_URING_SUBMIT_MAX_RETRIES	100
+#define IORING_MAX_ENTRIES		32768
 
 /*
  * A queue's bufpool is the only buffer the queue registers with io_uring, so
@@ -47,6 +48,7 @@
 
 struct fuse_ring_ent {
 	struct fuse_ring_queue *ring_queue; /* back pointer */
+	void *entry_userdata;
 	struct fuse_req req;
 
 	struct fuse_uring_req_header *req_header;
@@ -57,6 +59,7 @@ struct fuse_ring_ent {
 	uint64_t req_commit_id;
 
 	enum fuse_uring_cmd last_cmd;
+	uint16_t zero_copy_index;
 
 	/* header and payload */
 	struct iovec iov[2];
@@ -80,6 +83,9 @@ struct fuse_ring_queue {
 	 */
 	void *payload_mem;
 	size_t payload_mem_sz;
+
+	/* opaque MR of payload_mem from the app payload hook, or NULL */
+	void *payload_mem_handle;
 
 	/*
 	 * Index of payload_mem in this ring's registered buffer table, or -1
@@ -107,8 +113,14 @@ struct fuse_ring_queue {
 	/* one for the pool, one per entry handed to the application */
 	_Atomic int ref_cnt;
 
-	/* size depends on queue depth */
-	struct fuse_ring_ent ent[];
+	bool app_owned;
+	unsigned int fuse_fd_index;
+
+	bool zero_copy;
+	bool setup_pending;
+	unsigned int nr_entries;
+	size_t max_entries;
+	struct fuse_ring_ent *ent;
 };
 
 /**
@@ -135,9 +147,6 @@ struct fuse_ring_pool {
 	/* number of queues */
 	size_t nr_queues;
 
-	/* number of per queue entries */
-	size_t queue_depth;
-
 	/* max payload size for fuse requests*/
 	size_t max_req_payload_sz;
 
@@ -146,9 +155,6 @@ struct fuse_ring_pool {
 	 * max_req_payload_sz.
 	 */
 	size_t payload_chunk_sz;
-
-	/* size of a single queue */
-	size_t queue_mem_size;
 
 	unsigned int started_threads;
 	unsigned int failed_threads;
@@ -163,22 +169,9 @@ struct fuse_ring_pool {
 	struct fuse_ring_queue *queues;
 };
 
-static size_t
-fuse_ring_queue_size(const size_t q_depth)
-{
-	const size_t req_size = sizeof(struct fuse_ring_ent) * q_depth;
-
-	return sizeof(struct fuse_ring_queue) + req_size;
-}
-
-static struct fuse_ring_queue *
-fuse_uring_get_queue(struct fuse_ring_pool *fuse_ring, int qid)
-{
-	void *ptr =
-		((char *)fuse_ring->queues) + (qid * fuse_ring->queue_mem_size);
-
-	return ptr;
-}
+static void fuse_uring_register_sqe_fill(struct fuse_ring_queue *queue,
+					 struct fuse_ring_ent *ent,
+					 struct io_uring_sqe *sqe);
 
 /**
  * return a pointer to the 80B area
@@ -206,8 +199,8 @@ static void fuse_uring_sqe_set_req_data(struct fuse_uring_cmd_req *req,
 }
 
 static void
-fuse_uring_sqe_prepare(struct io_uring_sqe *sqe, struct fuse_ring_ent *req,
-		       __u32 cmd_op)
+fuse_uring_sqe_prepare(struct io_uring_sqe *sqe, __u32 cmd_op,
+		       unsigned int fuse_fd_index)
 {
 	/* These fields should be written once, never change */
 	sqe->opcode = IORING_OP_URING_CMD;
@@ -217,14 +210,12 @@ fuse_uring_sqe_prepare(struct io_uring_sqe *sqe, struct fuse_ring_ent *req,
 	 * given to io_uring_register_files()
 	 */
 	sqe->flags = IOSQE_FIXED_FILE;
-	sqe->fd = 0;
+	sqe->fd = fuse_fd_index;
 
 	sqe->uring_cmd_flags = 0;
 	sqe->buf_index = 0;
 	sqe->ioprio = 0;
 	sqe->off = 0;
-
-	io_uring_sqe_set_data(sqe, req);
 
 	sqe->cmd_op = cmd_op;
 	sqe->__pad1 = 0;
@@ -271,7 +262,59 @@ static int fuse_uring_submit(struct fuse_ring_queue *queue, unsigned int wait_nr
 	return 0;
 }
 
+static void fuse_uring_queue_get(struct fuse_ring_queue *queue);
 static void fuse_uring_queue_put(struct fuse_ring_queue *queue);
+
+/* Put the next command of @ent on the app-owned ring, for the app to submit */
+static void fuse_uring_app_sqe_fill(struct fuse_ring_queue *queue,
+				    struct fuse_ring_ent *ent)
+{
+	struct fuse_session_uring *uring = &queue->ring_pool->se->uring;
+	struct io_uring_sqe *sqe;
+	struct fuse_uring_cmd_req *cmd;
+
+	sqe = uring->app_ops.get_sqe(uring->app_ctx, queue->qid, ent);
+
+	/* get_sqe() is documented to never return NULL */
+	if (sqe == NULL) {
+		fuse_log(FUSE_LOG_ERR, "qid=%d app get_sqe() returned NULL\n",
+			 queue->qid);
+		abort();
+	}
+
+	fuse_uring_sqe_prepare(sqe, ent->last_cmd, queue->fuse_fd_index);
+	cmd = fuse_uring_get_sqe_cmd(sqe);
+	sqe->addr = 0;
+	sqe->len = 0;
+	if (ent->last_cmd != FUSE_IO_URING_CMD_ADD_QUEUE)
+		fuse_uring_sqe_set_bufpool(sqe, queue);
+
+	switch (ent->last_cmd) {
+	case FUSE_IO_URING_CMD_ADD_QUEUE:
+		fuse_uring_sqe_set_req_data(cmd, queue->qid, 0);
+		if (queue->zero_copy)
+			cmd->flags = FUSE_URING_ZERO_COPY;
+		break;
+	case FUSE_IO_URING_CMD_ADD_BUFPOOL:
+		fuse_uring_sqe_set_req_data(cmd, queue->qid, 0);
+		cmd->bufpool.uaddr = (uintptr_t)queue->payload_mem;
+		cmd->bufpool.len = queue->payload_mem_sz;
+		break;
+	case FUSE_IO_URING_CMD_REGISTER:
+		fuse_uring_register_sqe_fill(queue, ent, sqe);
+		cmd->ent_zero_copy_buf_index = ent->zero_copy_index;
+		break;
+	case FUSE_IO_URING_CMD_COMMIT_AND_FETCH:
+		fuse_uring_sqe_set_req_data(cmd, queue->qid, ent->req_commit_id);
+		break;
+	default:
+		/* Only queued commands can complete or be retried. */
+		abort();
+	}
+
+	/* held until the CQE, or until the reply of the request it brings */
+	fuse_uring_queue_get(queue);
+}
 
 static int fuse_uring_commit_sqe(struct fuse_ring_pool *ring_pool,
 				 struct fuse_ring_queue *queue,
@@ -286,6 +329,19 @@ static int fuse_uring_commit_sqe(struct fuse_ring_pool *ring_pool,
 		(struct fuse_uring_ent_in_out *)&rrh->ring_ent_in_out;
 	struct io_uring_sqe *sqe;
 	int res = 0;
+
+	if (queue->app_owned) {
+		/*
+		 * App-owned ring: the SQE comes from the app's get_sqe() and
+		 * the app submits it. No lock, the reactor thread replies.
+		 */
+		ring_ent->last_cmd = FUSE_IO_URING_CMD_COMMIT_AND_FETCH;
+		fuse_uring_app_sqe_fill(queue, ring_ent);
+
+		/* the request's queue reference; the queue may be gone after this */
+		fuse_uring_queue_put(queue);
+		return 0;
+	}
 
 	/*
 	 * Multi-issuer: serialise every submission-side SQ access under
@@ -312,7 +368,8 @@ static int fuse_uring_commit_sqe(struct fuse_ring_pool *ring_pool,
 	}
 
 	ring_ent->last_cmd = FUSE_IO_URING_CMD_COMMIT_AND_FETCH;
-	fuse_uring_sqe_prepare(sqe, ring_ent, ring_ent->last_cmd);
+	fuse_uring_sqe_prepare(sqe, ring_ent->last_cmd, 0);
+	io_uring_sqe_set_data(sqe, ring_ent);
 	fuse_uring_sqe_set_bufpool(sqe, queue);
 	fuse_uring_sqe_set_req_data(fuse_uring_get_sqe_cmd(sqe), queue->qid,
 				    ring_ent->req_commit_id);
@@ -340,7 +397,7 @@ out:
 }
 
 int fuse_req_get_payload(fuse_req_t req, char **payload, size_t *payload_sz,
-			 void **mr)
+			 void **mem_handle)
 {
 	struct fuse_ring_ent *ring_ent;
 
@@ -350,17 +407,39 @@ int fuse_req_get_payload(fuse_req_t req, char **payload, size_t *payload_sz,
 
 	ring_ent = container_of(req, struct fuse_ring_ent, req);
 
+	if (ring_ent->req_header->ring_ent_in_out.flags & FUSE_URING_ENT_ZERO_COPY)
+		return -ENODATA;
+
 	*payload = ring_ent->op_payload;
 	*payload_sz = ring_ent->req_payload_sz;
 
-	/*
-	 * For now unused, but will be used later when the application can
-	 * allocate the buffers itself and register them for rdma.
-	 */
-	if (mr)
-		*mr = NULL;
+	/* opaque MR from the app payload hook (NULL with the default allocator) */
+	if (mem_handle)
+		*mem_handle = ring_ent->ring_queue->payload_mem_handle;
 
 	return 0;
+}
+
+int fuse_req_get_zero_copy_index(fuse_req_t req)
+{
+	const struct fuse_ring_ent *ent;
+
+	if (!req->flags.is_uring)
+		return -1;
+	ent = container_of(req, struct fuse_ring_ent, req);
+	if (!(ent->req_header->ring_ent_in_out.flags & FUSE_URING_ENT_ZERO_COPY))
+		return -1;
+	return ent->zero_copy_index;
+}
+
+void *fuse_req_get_entry_userdata(fuse_req_t req)
+{
+	const struct fuse_ring_ent *ent;
+
+	if (!req->flags.is_uring)
+		return NULL;
+	ent = container_of(req, struct fuse_ring_ent, req);
+	return ent->entry_userdata;
 }
 
 int send_reply_uring(fuse_req_t req, int error, const void *arg, size_t argsize)
@@ -381,7 +460,7 @@ int send_reply_uring(fuse_req_t req, int error, const void *arg, size_t argsize)
 		fuse_log(FUSE_LOG_ERR, "argsize %zu exceeds buffer size %zu",
 			 argsize, max_payload_sz);
 		error = -EINVAL;
-	} else if (argsize) {
+	} else if (argsize && ring_ent->op_payload) {
 		if (arg != ring_ent->op_payload)
 			memcpy(ring_ent->op_payload, arg, argsize);
 	}
@@ -598,6 +677,7 @@ static void fuse_uring_pool_put(struct fuse_ring_pool *fuse_ring)
 static void fuse_uring_queue_destroy(struct fuse_ring_queue *queue)
 {
 	struct fuse_ring_pool *fuse_ring = queue->ring_pool;
+	struct fuse_session_uring *uring = &fuse_ring->se->uring;
 
 	if (queue->eventfd >= 0) {
 		close(queue->eventfd);
@@ -607,15 +687,26 @@ static void fuse_uring_queue_destroy(struct fuse_ring_queue *queue)
 	if (queue->ring.ring_fd != -1)
 		io_uring_queue_exit(&queue->ring);
 
-	for (size_t idx = 0; idx < fuse_ring->queue_depth; idx++) {
+	for (size_t idx = 0; queue->ent && idx < queue->max_entries; idx++) {
 		struct fuse_ring_ent *ent = &queue->ent[idx];
 
+		if (!ent->req_header)
+			break;
 		munmap(ent->req_header, queue->req_header_sz);
 	}
+	free(queue->ent);
 
-	/* op_payload of every entry points into this */
-	if (queue->payload_mem != NULL)
-		munmap(queue->payload_mem, queue->payload_mem_sz);
+	/* The application owns the pool it supplies. */
+	if (queue->payload_mem && !(queue->app_owned && queue->use_bufpool)) {
+		if (uring->app_ops.free_payload_mem)
+			uring->app_ops.free_payload_mem(uring->app_ctx,
+							queue->qid,
+							queue->payload_mem,
+							queue->payload_mem_sz,
+							queue->payload_mem_handle);
+		else
+			munmap(queue->payload_mem, queue->payload_mem_sz);
+	}
 
 	pthread_mutex_destroy(&queue->ring_lock);
 	fuse_uring_pool_put(fuse_ring);
@@ -653,8 +744,7 @@ static void fuse_session_destruct_uring(struct fuse_ring_pool *fuse_ring)
 	atomic_store(&fuse_ring->stopping, true);
 
 	for (size_t qid = 0; qid < fuse_ring->nr_queues; qid++) {
-		struct fuse_ring_queue *queue =
-			fuse_uring_get_queue(fuse_ring, qid);
+		struct fuse_ring_queue *queue = &fuse_ring->queues[qid];
 		uint64_t value = 1ULL;
 		ssize_t res;
 
@@ -679,8 +769,7 @@ static void fuse_session_destruct_uring(struct fuse_ring_pool *fuse_ring)
 	 * fuse_session_start_teardown_watchdog() is for.
 	 */
 	for (size_t qid = 0; qid < fuse_ring->nr_queues; qid++) {
-		struct fuse_ring_queue *queue =
-			fuse_uring_get_queue(fuse_ring, qid);
+		struct fuse_ring_queue *queue = &fuse_ring->queues[qid];
 
 		if (queue->tid != 0) {
 			pthread_join(queue->tid, NULL);
@@ -739,7 +828,8 @@ fuse_uring_setup_sqe(struct fuse_ring_queue *queue, __u32 cmd_op,
 		return NULL;
 	}
 
-	fuse_uring_sqe_prepare(sqe, NULL, cmd_op);
+	fuse_uring_sqe_prepare(sqe, cmd_op, 0);
+	io_uring_sqe_set_data(sqe, NULL);
 	sqe->addr = 0;
 	sqe->len = 0;
 
@@ -768,7 +858,7 @@ static int fuse_uring_add_queue(struct fuse_ring_queue *queue)
 	return fuse_uring_submit_setup_sqe(queue);
 }
 
-static int fuse_uring_add_bufpool(struct fuse_ring_queue *queue)
+static int fuse_uring_submit_bufpool(struct fuse_ring_queue *queue)
 {
 	struct fuse_uring_cmd_req *cmd_req;
 	struct io_uring_sqe *sqe;
@@ -819,7 +909,7 @@ static void fuse_uring_bind_ent_payloads(struct fuse_ring_queue *queue)
 {
 	const struct fuse_ring_pool *ring = queue->ring_pool;
 
-	for (size_t idx = 0; idx < ring->queue_depth; idx++)
+	for (size_t idx = 0; idx < queue->max_entries; idx++)
 		queue->ent[idx].op_payload = (char *)queue->payload_mem +
 					     idx * ring->payload_chunk_sz;
 }
@@ -856,9 +946,19 @@ static int fuse_uring_register_ent(struct fuse_ring_queue *queue,
 	}
 
 	ent->last_cmd = FUSE_IO_URING_CMD_REGISTER;
-	fuse_uring_sqe_prepare(sqe, ent, ent->last_cmd);
+	fuse_uring_sqe_prepare(sqe, ent->last_cmd, 0);
+	io_uring_sqe_set_data(sqe, ent);
 	fuse_uring_sqe_set_bufpool(sqe, queue);
+	fuse_uring_register_sqe_fill(queue, ent, sqe);
 
+	return 0;
+}
+
+/* Point a prepared REGISTER SQE at the header and payload buffers of @ent */
+static void fuse_uring_register_sqe_fill(struct fuse_ring_queue *queue,
+					 struct fuse_ring_ent *ent,
+					 struct io_uring_sqe *sqe)
+{
 	/* only needed for fetch */
 	ent->iov[0].iov_base = ent->req_header;
 	ent->iov[0].iov_len = queue->req_header_sz;
@@ -886,18 +986,14 @@ static int fuse_uring_register_ent(struct fuse_ring_queue *queue,
 
 	/* this is a fetch, kernel does not read commit id */
 	fuse_uring_sqe_set_req_data(fuse_uring_get_sqe_cmd(sqe), queue->qid, 0);
-
-	return 0;
-
 }
 
 static int fuse_uring_register_queue(struct fuse_ring_queue *queue)
 {
-	struct fuse_ring_pool *ring_pool = queue->ring_pool;
 	unsigned int sq_ready;
 	struct io_uring_sqe *sqe;
 
-	for (size_t idx = 0; idx < ring_pool->queue_depth; idx++) {
+	for (size_t idx = 0; idx < queue->max_entries; idx++) {
 		struct fuse_ring_ent *ent = &queue->ent[idx];
 		int res;
 
@@ -907,10 +1003,10 @@ static int fuse_uring_register_queue(struct fuse_ring_queue *queue)
 	}
 
 	sq_ready = io_uring_sq_ready(&queue->ring);
-	if (sq_ready != ring_pool->queue_depth) {
+	if (sq_ready != queue->max_entries) {
 		fuse_log(FUSE_LOG_ERR,
 			 "SQE ready mismatch, expected %zu got %u\n",
-			 ring_pool->queue_depth, sq_ready);
+			 queue->max_entries, sq_ready);
 		return -EINVAL;
 	}
 
@@ -932,12 +1028,12 @@ static int fuse_uring_register_queue(struct fuse_ring_queue *queue)
 static struct fuse_ring_pool *fuse_create_ring(struct fuse_session *se)
 {
 	struct fuse_ring_pool *fuse_ring = NULL;
-	const size_t nr_queues = get_nprocs_conf();
+	const size_t nr_queues = se->uring.app_owned ?
+		se->uring.nr_queues : (size_t)get_nprocs_conf();
 	size_t payload_sz = se->bufsize - FUSE_BUFFER_HEADER_SIZE;
 	bool use_bufpool = se->conn.want_ext & FUSE_CAP_IO_URING_BUFPOOL;
 	const size_t page_sz = sysconf(_SC_PAGESIZE);
 	size_t chunk_sz;
-	size_t queue_sz;
 
 	if (se->debug)
 		fuse_log(FUSE_LOG_DEBUG,
@@ -962,7 +1058,8 @@ static struct fuse_ring_pool *fuse_create_ring(struct fuse_session *se)
 		chunk_sz = FUSE_MIN_READ_BUFFER;
 
 	/* ADD_BUFPOOL passes the pool length in a u32 */
-	if (use_bufpool && se->uring.q_depth > UINT32_MAX / chunk_sz) {
+	if (!se->uring.app_owned && use_bufpool &&
+	    se->uring.q_depth > UINT32_MAX / chunk_sz) {
 		fuse_log(FUSE_LOG_WARNING,
 			 "fuse: %u buffers of %zu bytes exceed the pool limit, using a payload buffer per entry\n",
 			 se->uring.q_depth, chunk_sz);
@@ -982,18 +1079,15 @@ static struct fuse_ring_pool *fuse_create_ring(struct fuse_session *se)
 	fuse_ring->ref_cnt = 1;
 	fuse_session_get(se);
 
-	queue_sz = fuse_ring_queue_size(se->uring.q_depth);
-	fuse_ring->queues = calloc(1, queue_sz * nr_queues);
+	fuse_ring->queues = calloc(nr_queues, sizeof(*fuse_ring->queues));
 	if (fuse_ring->queues == NULL) {
 		fuse_log(FUSE_LOG_ERR, "Allocating the queues failed\n");
 		goto err;
 	}
 
 	fuse_ring->nr_queues = nr_queues;
-	fuse_ring->queue_depth = se->uring.q_depth;
 	fuse_ring->max_req_payload_sz = payload_sz;
 	fuse_ring->payload_chunk_sz = chunk_sz;
-	fuse_ring->queue_mem_size = queue_sz;
 	fuse_ring->single_issuer = se->conn.io_uring_single_issuer;
 
 	/*
@@ -1002,15 +1096,18 @@ static struct fuse_ring_pool *fuse_create_ring(struct fuse_session *se)
 	 * below
 	 */
 	for (size_t qid = 0; qid < nr_queues; qid++) {
-		struct fuse_ring_queue *queue =
-			fuse_uring_get_queue(fuse_ring, qid);
+		struct fuse_ring_queue *queue = &fuse_ring->queues[qid];
 
 		queue->ring.ring_fd = -1;
 		queue->qid = qid;
 		queue->ring_pool = fuse_ring;
 		queue->eventfd = -1;
 		queue->bufpool_buf_index = -1;
-		queue->use_bufpool = use_bufpool;
+		queue->app_owned = se->uring.app_owned;
+		if (!queue->app_owned) {
+			queue->use_bufpool = use_bufpool;
+			queue->max_entries = se->uring.q_depth;
+		}
 		pthread_mutex_init(&queue->ring_lock, NULL);
 		queue->ref_cnt = 1;
 		fuse_uring_pool_get(fuse_ring);
@@ -1055,7 +1152,8 @@ static void fuse_uring_resubmit(struct fuse_ring_queue *queue,
 		return;
 	}
 
-	fuse_uring_sqe_prepare(sqe, ent, ent->last_cmd);
+	fuse_uring_sqe_prepare(sqe, ent->last_cmd, 0);
+	io_uring_sqe_set_data(sqe, ent);
 	fuse_uring_sqe_set_bufpool(sqe, queue);
 
 	switch (ent->last_cmd) {
@@ -1083,17 +1181,9 @@ static void fuse_uring_resubmit(struct fuse_ring_queue *queue,
 		pthread_mutex_unlock(&queue->ring_lock);
 }
 
-static void fuse_uring_handle_cqe(struct fuse_ring_queue *queue,
-				  struct io_uring_cqe *cqe)
+static void fuse_uring_dispatch_request(struct fuse_ring_ent *ent)
 {
-	struct fuse_ring_ent *ent = io_uring_cqe_get_data(cqe);
-
-	if (!ent) {
-		fuse_log(FUSE_LOG_ERR,
-			 "cqe=%p io_uring_cqe_get_data returned NULL\n", cqe);
-		return;
-	}
-
+	struct fuse_ring_queue *queue = ent->ring_queue;
 	struct fuse_req *req = &ent->req;
 	struct fuse_ring_pool *fuse_ring = queue->ring_pool;
 	struct fuse_uring_req_header *rrh = ent->req_header;
@@ -1113,7 +1203,11 @@ static void fuse_uring_handle_cqe(struct fuse_ring_queue *queue,
 		abort();
 	}
 
-	if (queue->use_bufpool) {
+	if ((ent_in_out->flags & FUSE_URING_ENT_ZERO_COPY) &&
+	    in->opcode == FUSE_READ) {
+		/* The kernel assigns no pool buffer to a zero-copy read. */
+		ent->op_payload = NULL;
+	} else if (queue->use_bufpool) {
 		/*
 		 * The buffer the kernel picked for this request out of the
 		 * bufpool.
@@ -1199,7 +1293,12 @@ static int fuse_uring_queue_handle_cqes(struct fuse_ring_queue *queue)
 			ret = err;
 			break;
 		} else {
-			fuse_uring_handle_cqe(queue, cqe);
+			ent = io_uring_cqe_get_data(cqe);
+			if (ent)
+				fuse_uring_dispatch_request(ent);
+			else
+				fuse_log(FUSE_LOG_ERR,
+					 "cqe=%p io_uring_cqe_get_data returned NULL\n", cqe);
 		}
 	}
 
@@ -1295,49 +1394,51 @@ static void *alloc_local(size_t size)
 }
 
 /*
- * @return negative error code or io-uring file descriptor
+ * Give the queue its header and payload buffers and prepare its entries for
+ * registration. Shared by the libfuse-owned and the app-owned driver.
  */
-static int fuse_uring_init_queue(struct fuse_ring_queue *queue)
+static int fuse_uring_queue_alloc_buffers(struct fuse_ring_queue *queue,
+					  unsigned int zero_copy_base)
 {
 	struct fuse_ring_pool *ring = queue->ring_pool;
 	struct fuse_session *se = ring->se;
-	int res;
+	const unsigned int max_entries = queue->max_entries;
 	size_t page_sz = sysconf(_SC_PAGESIZE);
 
-	queue->eventfd = eventfd(0, EFD_CLOEXEC);
-	if (queue->eventfd < 0) {
-		res = -errno;
-		fuse_log(FUSE_LOG_ERR,
-			 "Failed to create eventfd for qid %d: %s\n",
-			 queue->qid, strerror(errno));
-		return res;
-	}
-
-	res = fuse_queue_setup_io_uring(&queue->ring, queue->qid,
-					ring->queue_depth, se->fd,
-					queue->eventfd, ring->single_issuer);
-	if (res != 0) {
-		fuse_log(FUSE_LOG_ERR, "qid=%d io_uring init failed\n",
-			 queue->qid);
-		return res;
-	}
+	if (max_entries > IORING_MAX_ENTRIES)
+		return -EOVERFLOW;
 
 	queue->req_header_sz = ROUND_UP(sizeof(struct fuse_uring_req_header),
 				       page_sz);
 
-	queue->payload_mem_sz = ring->queue_depth * ring->payload_chunk_sz;
-	queue->payload_mem = alloc_local(queue->payload_mem_sz);
-	if (!queue->payload_mem)
+	queue->ent = calloc(max_entries, sizeof(*queue->ent));
+	if (!queue->ent)
 		return -ENOMEM;
 
-	if (queue->use_bufpool)
-		fuse_uring_register_bufpool(queue);
+	if (!(queue->app_owned && queue->use_bufpool)) {
+		if (max_entries > SIZE_MAX / ring->payload_chunk_sz)
+			return -EOVERFLOW;
+		queue->payload_mem_sz = max_entries * ring->payload_chunk_sz;
+		if (se->uring.app_ops.alloc_payload_mem)
+			queue->payload_mem = se->uring.app_ops.alloc_payload_mem(
+				se->uring.app_ctx, queue->qid,
+				queue->payload_mem_sz, &queue->payload_mem_handle);
+		else
+			queue->payload_mem = alloc_local(queue->payload_mem_sz);
+		if (!queue->payload_mem)
+			return -ENOMEM;
 
-	for (size_t idx = 0; idx < ring->queue_depth; idx++) {
+		if (queue->use_bufpool)
+			fuse_uring_register_bufpool(queue);
+	}
+
+	for (size_t idx = 0; idx < max_entries; idx++) {
 		struct fuse_ring_ent *ring_ent = &queue->ent[idx];
 		struct fuse_req *req = &ring_ent->req;
 
 		ring_ent->ring_queue = queue;
+		if (queue->zero_copy)
+			ring_ent->zero_copy_index = zero_copy_base + idx;
 
 		/*
 		 * Also allocate the header to have it page aligned, which
@@ -1359,6 +1460,40 @@ static int fuse_uring_init_queue(struct fuse_ring_queue *queue)
 	if (!queue->use_bufpool)
 		fuse_uring_bind_ent_payloads(queue);
 
+	return 0;
+}
+
+/*
+ * @return negative error code or io-uring file descriptor
+ */
+static int fuse_uring_init_queue(struct fuse_ring_queue *queue)
+{
+	const struct fuse_ring_pool *ring = queue->ring_pool;
+	const struct fuse_session *se = ring->se;
+	int res;
+
+	queue->eventfd = eventfd(0, EFD_CLOEXEC);
+	if (queue->eventfd < 0) {
+		res = -errno;
+		fuse_log(FUSE_LOG_ERR,
+			 "Failed to create eventfd for qid %d: %s\n",
+			 queue->qid, strerror(errno));
+		return res;
+	}
+
+	res = fuse_queue_setup_io_uring(&queue->ring, queue->qid,
+					queue->max_entries, se->fd,
+					queue->eventfd, ring->single_issuer);
+	if (res != 0) {
+		fuse_log(FUSE_LOG_ERR, "qid=%d io_uring init failed\n",
+			 queue->qid);
+		return res;
+	}
+
+	res = fuse_uring_queue_alloc_buffers(queue, 0);
+	if (res != 0)
+		return res;
+
 	return queue->ring.ring_fd;
 }
 
@@ -1375,7 +1510,7 @@ static int fuse_uring_start_queue(struct fuse_ring_queue *queue)
 	if (queue->use_bufpool) {
 		res = fuse_uring_add_queue(queue);
 		if (!res)
-			res = fuse_uring_add_bufpool(queue);
+			res = fuse_uring_submit_bufpool(queue);
 		if (res) {
 			fuse_log(FUSE_LOG_WARNING,
 				 "qid=%d bufpool setup failed (%s), falling back to a payload buffer per entry\n",
@@ -1516,7 +1651,7 @@ static int fuse_uring_start_ring_threads(struct fuse_ring_pool *ring)
 	int rc = 0;
 
 	for (size_t qid = 0; qid < ring->nr_queues; qid++) {
-		struct fuse_ring_queue *queue = fuse_uring_get_queue(ring, qid);
+		struct fuse_ring_queue *queue = &ring->queues[qid];
 
 		rc = pthread_create(&queue->tid, NULL, fuse_uring_thread, queue);
 		if (rc != 0)
@@ -1584,15 +1719,30 @@ err:
 
 int fuse_uring_stop(struct fuse_session *se)
 {
+	if (se->uring.app_owned) {
+		/* The reactor reads the queues until the application joins it. */
+		atomic_store(&se->uring.app_status, -ENODEV);
+		return 0;
+	}
+
+	fuse_uring_destroy(se);
+
+	return 0;
+}
+
+void fuse_uring_destroy(struct fuse_session *se)
+{
 	struct fuse_ring_pool *ring = se->uring.pool;
 
 	if (ring == NULL)
-		return 0;
+		return;
 
+	/*
+	 * App-owned queues have tid 0, eventfd -1 and ring_fd -1, so the
+	 * thread/eventfd/ring teardown is skipped for them.
+	 */
 	fuse_session_destruct_uring(ring);
 	se->uring.pool = NULL;
-
-	return 0;
 }
 
 void fuse_uring_wake_ring_threads(struct fuse_session *se)
@@ -1602,4 +1752,194 @@ void fuse_uring_wake_ring_threads(struct fuse_session *se)
 	/* Wake up the threads to let them send SQEs */
 	for (size_t qid = 0; qid < ring->nr_queues; qid++)
 		sem_post(&ring->init_sem);
+}
+
+static void fuse_uring_app_register(struct fuse_ring_queue *queue,
+				    unsigned int entry_idx)
+{
+	struct fuse_ring_ent *ent = &queue->ent[entry_idx];
+
+	ent->last_cmd = FUSE_IO_URING_CMD_REGISTER;
+	fuse_uring_app_sqe_fill(queue, ent);
+}
+
+void fuse_uring_process_cqe(struct fuse_ring_ent *ent,
+			    const struct io_uring_cqe *cqe)
+{
+	struct fuse_ring_queue *queue = ent->ring_queue;
+	struct fuse_session *se = queue->ring_pool->se;
+	int err = cqe->res;
+
+	if (err == -EAGAIN || err == -EINTR) {
+		/* keep the same command and fill another SQE for it */
+		fuse_uring_app_sqe_fill(queue, ent);
+	} else if (err) {
+		/* -ENOTCONN: the kernel aborted the connection at umount */
+		if (err != -ENOTCONN) {
+			fuse_log(FUSE_LOG_ERR,
+				 "qid=%d FUSE io_uring command %u failed: %s\n",
+				 queue->qid, ent->last_cmd, strerror(-err));
+			se->error = err;
+			fuse_session_exit(se);
+		}
+	} else if (ent->last_cmd == FUSE_IO_URING_CMD_ADD_QUEUE) {
+		ent->last_cmd = FUSE_IO_URING_CMD_ADD_BUFPOOL;
+		fuse_uring_app_sqe_fill(queue, ent);
+	} else if (ent->last_cmd == FUSE_IO_URING_CMD_ADD_BUFPOOL) {
+		queue->setup_pending = false;
+		for (unsigned int entry_idx = 0; entry_idx < queue->nr_entries;
+		     entry_idx++)
+			fuse_uring_app_register(queue, entry_idx);
+	} else if (fuse_session_exited(se)) {
+		/* a request taken now would never be answered */
+	} else {
+		fuse_uring_dispatch_request(ent);
+	}
+	fuse_uring_queue_put(queue);
+}
+
+size_t fuse_uring_get_max_payload(const struct fuse_session *se)
+{
+	return se->bufsize - FUSE_BUFFER_HEADER_SIZE;
+}
+
+int fuse_uring_get_nr_queues(struct fuse_session *se)
+{
+	return se->uring.nr_queues;
+}
+
+unsigned int fuse_uring_get_ring_flags(struct fuse_session *se)
+{
+	(void)se;
+	return IORING_SETUP_SQE128;
+}
+
+int fuse_uring_use_app_rings(struct fuse_session *se,
+			     const struct fuse_uring_app_ops *ops,
+			     size_t op_size)
+{
+	if (!ops || op_size < sizeof(*ops) || !ops->get_sqe ||
+	    !!ops->alloc_payload_mem != !!ops->free_payload_mem)
+		return -EINVAL;
+
+	/* Copy at most what this libfuse knows about (ABI growth via op_size) */
+	if (op_size > sizeof(se->uring.app_ops))
+		op_size = sizeof(se->uring.app_ops);
+	memcpy(&se->uring.app_ops, ops, op_size);
+	se->uring.app_ctx = se->userdata;
+
+	if (se->exit_fd == -1) {
+		se->exit_fd = eventfd(0, EFD_CLOEXEC);
+		if (se->exit_fd == -1)
+			return -errno;
+	}
+
+	se->uring.enabled = true;
+	se->uring.app_owned = true;
+	se->uring.bufpool = true;
+	se->uring.nr_queues = get_nprocs_conf();
+	atomic_store(&se->uring.app_status, -EAGAIN);
+	return 0;
+}
+
+int fuse_uring_app_start(struct fuse_session *se)
+{
+	se->uring.pool = fuse_create_ring(se);
+	return se->uring.pool ? 0 : -ENOMEM;
+}
+
+static int fuse_uring_app_queue(struct fuse_session *se, unsigned int qid,
+				struct fuse_ring_queue **queue)
+{
+	int status = atomic_load(&se->uring.app_status);
+
+	if (!se->uring.app_owned)
+		return -ENODEV;
+	if (status)
+		return status;
+	if (!se->uring.pool)
+		return -ENODEV;
+	if (qid >= se->uring.nr_queues)
+		return -EINVAL;
+	*queue = &se->uring.pool->queues[qid];
+	return 0;
+}
+
+int fuse_uring_prepare_queue(struct fuse_session *se, unsigned int qid,
+			     const struct fuse_uring_queue_params *params)
+{
+	struct fuse_ring_queue *queue;
+	int res = fuse_uring_app_queue(se, qid, &queue);
+
+	if (res)
+		return res;
+	if (queue->max_entries)
+		return -EALREADY;
+	if (!params || !params->max_entries ||
+	    params->flags & ~(FUSE_URING_QUEUE_BUFPOOL | FUSE_URING_QUEUE_ZERO_COPY))
+		return -EINVAL;
+
+	queue->use_bufpool = params->flags & FUSE_URING_QUEUE_BUFPOOL;
+	queue->zero_copy = params->flags & FUSE_URING_QUEUE_ZERO_COPY;
+	if (queue->use_bufpool && !(se->conn.want_ext & FUSE_CAP_IO_URING_BUFPOOL))
+		return -EOPNOTSUPP;
+	if (queue->zero_copy &&
+	    (!queue->use_bufpool || params->zero_copy_base > UINT16_MAX ||
+	     params->max_entries - 1 > UINT16_MAX - params->zero_copy_base))
+		return -EINVAL;
+
+	queue->fuse_fd_index = params->fuse_fd_index;
+	queue->max_entries = params->max_entries;
+	res = fuse_uring_queue_alloc_buffers(queue, params->zero_copy_base);
+	if (res)
+		fuse_session_exit(se);
+	return res;
+}
+
+int fuse_uring_add_bufpool(struct fuse_session *se, unsigned int qid,
+			   const struct fuse_uring_bufpool *pool)
+{
+	struct fuse_ring_queue *queue;
+	int res = fuse_uring_app_queue(se, qid, &queue);
+
+	if (res)
+		return res;
+	if (!queue->ent || !queue->use_bufpool || !pool || !pool->addr ||
+	    pool->size < queue->ring_pool->payload_chunk_sz ||
+	    pool->size > UINT32_MAX || pool->buf_index < -1 ||
+	    pool->buf_index > UINT16_MAX)
+		return -EINVAL;
+	if (queue->payload_mem)
+		return -EALREADY;
+
+	queue->payload_mem = pool->addr;
+	queue->payload_mem_sz = pool->size;
+	queue->bufpool_buf_index = pool->buf_index;
+
+	/* The first entry is idle until ADD_BUFPOOL completes. */
+	queue->setup_pending = true;
+	queue->ent[0].last_cmd = FUSE_IO_URING_CMD_ADD_QUEUE;
+	fuse_uring_app_sqe_fill(queue, &queue->ent[0]);
+	return 0;
+}
+
+int fuse_uring_register_entry(struct fuse_session *se, unsigned int qid,
+			      void *entry_userdata)
+{
+	struct fuse_ring_queue *queue;
+	int res = fuse_uring_app_queue(se, qid, &queue);
+
+	if (res)
+		return res;
+	if (!queue->ent || !queue->payload_mem)
+		return -EINVAL;
+	if (queue->nr_entries == queue->max_entries)
+		return -ENOSPC;
+
+	unsigned int entry_idx = queue->nr_entries++;
+
+	queue->ent[entry_idx].entry_userdata = entry_userdata;
+	if (!queue->setup_pending)
+		fuse_uring_app_register(queue, entry_idx);
+	return 0;
 }

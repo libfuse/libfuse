@@ -11,6 +11,7 @@
 
 #include "fuse.h"
 #include "fuse_lowlevel.h"
+#include "fuse_uring.h"
 #include "util.h"
 
 #include <pthread.h>
@@ -95,6 +96,14 @@ struct fuse_session_uring {
 
 	struct fuse_ring_pool *pool;
 	_Atomic fuse_teardown_waiting_fn fsu_test_teardown_waiting;
+
+	/* optional app payload-allocation hooks (zeroed = libfuse default) */
+	struct fuse_uring_app_ops app_ops;
+	void *app_ctx;
+
+	bool app_owned;
+	unsigned int nr_queues;
+	_Atomic int app_status;
 };
 
 struct fuse_timeout_thread;
@@ -163,6 +172,7 @@ struct fuse_session {
 	pthread_t init_thread;
 	int init_error;
 	int init_wakeup_fd;
+	int exit_fd;
 
 	/*
 	 * auto_unmount fusermount3 comm socket; closing it triggers the unmount,
