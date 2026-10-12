@@ -321,10 +321,13 @@ int fuse_send_reply_iov_nofree(fuse_req_t req, int error, struct iovec *iov,
 static int send_reply_iov(fuse_req_t req, int error, struct iovec *iov,
 			  int count)
 {
+	/* an io-uring reply frees the request before its commit */
+	const bool is_uring = req->flags.is_uring;
 	int res;
 
 	res = fuse_send_reply_iov_nofree(req, error, iov, count);
-	fuse_free_req(req);
+	if (!is_uring)
+		fuse_free_req(req);
 	return res;
 }
 

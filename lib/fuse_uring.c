@@ -257,9 +257,10 @@ int send_reply_uring(fuse_req_t req, int error, const void *arg, size_t argsize)
 	out->error  = error;
 	out->unique = req->unique;
 
-	res = fuse_uring_commit_sqe(ring_pool, queue, ring_ent);
-
+	/* the entry can carry the next request as soon as it is committed */
 	fuse_free_req(req);
+
+	res = fuse_uring_commit_sqe(ring_pool, queue, ring_ent);
 
 	return res;
 }
@@ -290,9 +291,10 @@ int fuse_reply_data_uring(fuse_req_t req, struct fuse_bufvec *bufv,
 
 	ent_in_out->payload_sz = res > 0 ? res : 0;
 
-	res = fuse_uring_commit_sqe(ring_pool, queue, ring_ent);
-
+	/* the entry can carry the next request as soon as it is committed */
 	fuse_free_req(req);
+
+	res = fuse_uring_commit_sqe(ring_pool, queue, ring_ent);
 
 	return res;
 }
@@ -336,6 +338,9 @@ int fuse_send_msg_uring(fuse_req_t req, struct iovec *iov, int count)
 	out->error  = res;
 	out->unique = req->unique;
 	out->len = len;
+
+	/* the entry can carry the next request as soon as it is committed */
+	fuse_free_req(req);
 
 	return fuse_uring_commit_sqe(ring_pool, queue, ring_ent);
 }
