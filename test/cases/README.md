@@ -290,6 +290,7 @@ fuse_test_assert_super_opt_prefix <mnt> <p>... # e.g. user_id=
 fuse_test_assert_fstype <mnt> <fstype>...      # any one is acceptable
 fuse_test_assert_source <mnt> <source>...      # any one is acceptable
 fuse_test_fusermount_rejects <mnt> <reason>    # fusermount3 refuses to mount it
+fuse_test_fusermount_overmount <uid> <dir>     # -u spares mounts on top
 
 # the remainder
 fuse_test_printcap_caps <src-root>          # every FUSE_CAP_* is in the header
