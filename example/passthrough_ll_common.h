@@ -61,7 +61,13 @@ static inline struct lo_inode *lo_inode(fuse_req_t req, fuse_ino_t ino)
 
 static inline int lo_fd(fuse_req_t req, fuse_ino_t ino)
 {
-	return lo_inode(req, ino)->fd;
+	struct lo_data *lo = lo_data(req);
+	int fd;
+
+	pthread_mutex_lock(&lo->mutex);
+	fd = lo_inode(req, ino)->fd;
+	pthread_mutex_unlock(&lo->mutex);
+	return fd;
 }
 
 struct lo_dirp {
