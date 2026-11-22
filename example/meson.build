@@ -4,7 +4,9 @@ examples = [ 'passthrough', 'passthrough_fh',
              'ioctl', 'ioctl_ll', 'cuse', 'cuse_client' ]
 
 if not platform.endswith('bsd') and platform != 'dragonfly'
-    examples += [ 'passthrough_ll' ]
+    executable('passthrough_ll', ['passthrough_ll.c', 'passthrough_ll_common.c'],
+               dependencies: [ libfuse_dep ],
+               install: false)
 
     if private_cfg.get('HAVE_CUSTOM_IO', false)
         examples += [ 'hello_ll_uds' ]
