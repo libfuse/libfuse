@@ -5504,6 +5504,7 @@ int fuse_session_mount(struct fuse_session *se, const char *_mountpoint)
 				fd);
 			goto error_out;
 		}
+		se->mount_state.external_mount = true;
 		goto out;
 	}
 
@@ -5513,7 +5514,7 @@ int fuse_session_mount(struct fuse_session *se, const char *_mountpoint)
 	/* fall back to old API, possible as long as another fd is used */
 	if (fd < 0) {
 		se->error = 0; /* reset error of new api */
-		fd = fuse_kern_mount(mountpoint, se->mo);
+		fd = fuse_kern_mount(mountpoint, se->mo, &se->mount_state);
 		if (fd < 0)
 			goto error_out;
 	}
@@ -5541,7 +5542,7 @@ void fuse_session_unmount(struct fuse_session *se)
 		char *mountpoint = atomic_exchange(&se->mountpoint, NULL);
 
 		fuse_session_watchdog_drop_session_fd(se);
-		fuse_kern_unmount(mountpoint, se->fd);
+		fuse_kern_unmount(mountpoint, se->fd, &se->mount_state);
 		se->fd = -1;
 		free(mountpoint);
 	}

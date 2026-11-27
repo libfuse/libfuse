@@ -477,13 +477,15 @@ static int receive_fd(int fd)
 	return *(int*)CMSG_DATA(cmsg);
 }
 
-void fuse_kern_unmount(const char *mountpoint, int fd)
+void fuse_kern_unmount(const char *mountpoint, int fd,
+		       const struct fuse_mount_state *state)
 {
 	int res;
 
 	if (fd != -1) {
 		struct pollfd pfd;
 
+		(void)state;
 		pfd.fd = fd;
 		pfd.events = 0;
 		res = poll(&pfd, 1, 0);
@@ -1066,12 +1068,14 @@ int fuse_kern_mount_get_base_mtab_opts(const struct mount_opts *mo,
 	return 0;
 }
 
-int fuse_kern_mount(const char *mountpoint, struct mount_opts *mo)
+int fuse_kern_mount(const char *mountpoint, struct mount_opts *mo,
+		    struct fuse_mount_state *state)
 {
 	int res = -1;
 	char *mtab_opts = NULL;
 
 	res = -1;
+	(void)state;
 	if (fuse_kern_mount_get_base_mtab_opts(mo, &mtab_opts) == -1)
 		goto out;
 

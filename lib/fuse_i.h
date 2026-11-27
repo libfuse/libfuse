@@ -20,6 +20,10 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 
+#ifdef __FreeBSD__
+#include <sys/mount.h>
+#endif
+
 #ifndef MIN
 #define MIN(a, b) \
 ({									\
@@ -98,6 +102,13 @@ struct fuse_session_uring {
 };
 
 struct fuse_timeout_thread;
+
+struct fuse_mount_state {
+	bool external_mount;
+#ifdef __FreeBSD__
+	fsid_t f_fsid;
+#endif
+};
 
 enum fuse_sync_init {
 	FUSE_SYNC_INIT_AUTO = 0, /* auto detection using fuse_daemonize_early_start */
@@ -182,6 +193,9 @@ struct fuse_session {
 	 */
 	uint32_t conn_want;
 	uint64_t conn_want_ext;
+
+	/* Additional mount state, such as stable FSID on FreeBSD */
+	struct fuse_mount_state mount_state;
 };
 
 struct fuse_chan {
@@ -297,8 +311,10 @@ extern atomic_bool fuse_exiting;
 
 /* Mount-related functions */
 void fuse_mount_version(void);
-void fuse_kern_unmount(const char *mountpoint, int fd);
-int fuse_kern_mount(const char *mountpoint, struct mount_opts *mo);
+void fuse_kern_unmount(const char *mountpoint, int fd,
+		       const struct fuse_mount_state *state);
+int fuse_kern_mount(const char *mountpoint, struct mount_opts *mo,
+		    struct fuse_mount_state *state);
 int fuse_kern_mount_prepare(const char *mountpoint, struct mount_opts *mo);
 int fuse_kern_do_mount(const char *mountpoint, struct mount_opts *mo,
 		       const char *mnt_opts);

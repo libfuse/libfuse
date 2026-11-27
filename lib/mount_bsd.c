@@ -10,6 +10,7 @@
 
 #include "fuse_config.h"
 #include "fuse_i.h"
+#include "fuse_log.h"
 #include "mount_common_i.h"
 #include "fuse_misc.h"
 #include "fuse_opt.h"
@@ -95,6 +96,9 @@ static const struct fuse_opt fuse_mount_opts[] = {
 #if __FreeBSD_version >= 1300048
 	FUSE_DUAL_OPT_KEY("nocover",		KEY_KERN),
 #endif
+#if __FreeBSD_version >= 1600010
+	FUSE_DUAL_OPT_KEY("auto_unmount", KEY_KERN),
+#endif
 	/* stock FBSD mountopt parsing routine lets anything be negated... */
 	/*
 	 * Linux specific mount options, but let just the mount util
@@ -133,11 +137,30 @@ static int fuse_mount_opt_proc(void *data, const char *arg, int key,
 	return 1;
 }
 
-void fuse_kern_unmount(const char *mountpoint, int fd)
+void fuse_kern_unmount(const char *mountpoint, int fd,
+		       const struct fuse_mount_state *state)
 {
+	char fsidbuf[64];
+
 	if (close(fd) < 0)
 		fuse_log(FUSE_LOG_WARNING, "closing FD %d failed: %s\n", fd, strerror(errno));
-	if (unmount(mountpoint, MNT_FORCE) < 0)
+	/* Unmount using file system ID.
+	 * FreeBSD's auto_unmount unmounts when the file descriptor is closed.
+	 * Therefore we have two issues. The first is that forcing an unmount
+	 * can be a security issue if the FUSE mount point shadowed a mount.
+	 * The second, a minor issue, is that we don't want the error message
+	 * to print for auto_unmount.
+	 *
+	 * Unmounting using file system ID solves the first and checking for
+	 * ENOENT solves the second. This pattern is copied near verbatim from
+	 * sbin/umount/umount.c.
+	 */
+	if (state == NULL || state->external_mount)
+		return;
+
+	snprintf(fsidbuf, sizeof(fsidbuf), "FSID:%d:%d", state->f_fsid.val[0],
+		 state->f_fsid.val[1]);
+	if (unmount(fsidbuf, MNT_BYFSID | MNT_FORCE) < 0 && errno != ENOENT)
 		fuse_log(FUSE_LOG_ERR, "unmounting %s failed: %s\n",
 			 mountpoint, strerror(errno));
 }
@@ -264,12 +287,66 @@ void destroy_mount_opts(struct mount_opts *mo)
 	free(mo);
 }
 
-int fuse_kern_mount(const char *mountpoint, struct mount_opts *mo)
+static int fetch_fsid(const char *mountpoint, fsid_t *fsid)
 {
+	struct statfs *sfs;
+	long count;
+	long bufsz;
+	int result = -1;
+
+	count = getfsstat(NULL, 0, MNT_NOWAIT);
+	if (count <= 0)
+		return -1;
+
+	bufsz = count * sizeof(struct statfs);
+	sfs = malloc(bufsz);
+	if (sfs == NULL)
+		return -1;
+
+	/* statfs can forward the request to FUSE which can deadlock if
+	 * we don't have a thread to service the request. Use NOWAIT.
+	 */
+	count = getfsstat(sfs, bufsz, MNT_NOWAIT);
+	for (long i = 0; i < count; ++i) {
+		if (strcmp(mountpoint, sfs[i].f_mntonname) == 0) {
+			*fsid = sfs[i].f_fsid;
+			result = 0;
+			break;
+		}
+	}
+
+	free(sfs);
+	return result;
+}
+
+int fuse_kern_mount(const char *mountpoint, struct mount_opts *mo,
+		    struct fuse_mount_state *state)
+{
+	int fd;
+
 	/* mount util should not try to spawn the daemon */
 	setenv("MOUNT_FUSEFS_SAFE", "1", 1);
 	/* to notify the mount util it's called from lib */
 	setenv("MOUNT_FUSEFS_CALL_BY_LIB", "1", 1);
 
-	return fuse_mount_core(mountpoint, mo->kernel_opts);
+	fd = fuse_mount_core(mountpoint, mo->kernel_opts);
+	if (fd < 0 || state == NULL)
+		return fd;
+
+	state->external_mount = getenv("FUSE_NO_MOUNT") != NULL ||
+				mountpoint == NULL;
+	if (state->external_mount)
+		return fd;
+
+	if (fetch_fsid(mountpoint, &state->f_fsid)) {
+		fuse_log(FUSE_LOG_ERR, "stat mountpoint %s failed: %s",
+			 mountpoint, strerror(errno));
+		if (close(fd) < 0)
+			fuse_log(FUSE_LOG_WARNING, "closing FD %d failed: %s\n",
+				 fd, strerror(errno));
+
+		return -1;
+	}
+
+	return fd;
 }
