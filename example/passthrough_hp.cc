@@ -1312,6 +1312,7 @@ static void sfs_tmpfile(fuse_req_t req, fuse_ino_t parent, mode_t mode,
 
 	{
 		lock_guard<mutex> g{ inode->m };
+		inode->nopen++;
 
 		sfs_create_open_flags(fi);
 
