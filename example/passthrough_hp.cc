@@ -188,6 +188,28 @@ static Fs fs{};
 	(fs.nosplice ? FUSE_BUF_NO_SPLICE : \
 		       static_cast<fuse_buf_copy_flags>(FUSE_BUF_SPLICE_MOVE))
 
+/* Remove an inode only after both lookup references and open handles are
+ * gone. fs.mutex protects the map and must be acquired before Inode::m.
+ */
+static void maybe_remove_inode(const SrcId &id)
+{
+	lock_guard<mutex> g_fs{ fs.mutex };
+	auto it = fs.inodes.find(id);
+	if (it == fs.inodes.end())
+		return;
+
+	{
+		Inode &inode = it->second;
+		lock_guard<mutex> g{ inode.m };
+		if (inode.nlookup || inode.nopen)
+			return;
+	}
+
+	if (fs.debug)
+		cerr << "DEBUG: cleaning up inode " << id.first << endl;
+	fs.inodes.erase(it);
+}
+
 static Inode &get_inode(fuse_ino_t ino)
 {
 	if (ino == FUSE_ROOT_ID)
@@ -838,14 +860,7 @@ static void forget_one(fuse_ino_t ino, uint64_t n)
 	 * look it up by key instead of reusing the reference and let a
 	 * resurrecting do_lookup() win the count check
 	 */
-	lock_guard<mutex> g_fs{ fs.mutex };
-	auto it = fs.inodes.find(id);
-	if (it == fs.inodes.end() || it->second.nlookup)
-		return;
-
-	if (fs.debug)
-		cerr << "DEBUG: forget: cleaning up inode " << id.first << endl;
-	fs.inodes.erase(it);
+	maybe_remove_inode(id);
 }
 
 static void sfs_forget(fuse_req_t req, fuse_ino_t ino, uint64_t nlookup)
@@ -1297,6 +1312,7 @@ static void sfs_tmpfile(fuse_req_t req, fuse_ino_t parent, mode_t mode,
 
 	{
 		lock_guard<mutex> g{ inode->m };
+		inode->nopen++;
 
 		sfs_create_open_flags(fi);
 
@@ -1391,10 +1407,15 @@ static void sfs_release(fuse_req_t req, fuse_ino_t ino, fuse_file_info *fi)
 {
 	Inode &inode = get_inode(ino);
 	int backing_id = 0;
+	bool last_open = false;
+	SrcId id;
 
 	{
 		lock_guard<mutex> g{ inode.m };
 		inode.nopen--;
+		last_open = !inode.nopen;
+		if (last_open)
+			id = {inode.src_ino, inode.src_dev};
 
 		/* Close the shared backing file on last file close of an inode */
 		if (inode.backing_id && !inode.nopen) {
@@ -1414,6 +1435,8 @@ static void sfs_release(fuse_req_t req, fuse_ino_t ino, fuse_file_info *fi)
 	}
 
 	close(fi->fh);
+	if (last_open)
+		maybe_remove_inode(id);
 	fuse_reply_err(req, 0);
 }
 
