@@ -1506,14 +1506,21 @@ static void do_write_buf(fuse_req_t req, size_t size, off_t off,
 	}
 
 	fuse_bufvec out_buf = FUSE_BUFVEC_INIT(size);
-	out_buf.buf[0].flags =
-		static_cast<fuse_buf_flags>(FUSE_BUF_IS_FD | FUSE_BUF_FD_SEEK);
+	out_buf.buf[0].flags = static_cast<fuse_buf_flags>(
+		FUSE_BUF_IS_FD | FUSE_BUF_FD_SEEK | FUSE_BUF_FD_RETRY);
 	out_buf.buf[0].fd = fi->fh;
 	out_buf.buf[0].pos = off;
 
+	errno = 0;
 	auto res = fuse_buf_copy(&out_buf, in_buf, FUSE_BUF_COPY_FLAGS);
 	if (res < 0)
 		fuse_reply_err(req, -res);
+	else if ((size_t)res < size)
+		/*
+		 * The kernel's write-back cache takes a short write as
+		 * complete and would lose the rest without an error.
+		 */
+		fuse_reply_err(req, errno ? errno : EIO);
 	else
 		fuse_reply_write(req, (size_t)res);
 }
