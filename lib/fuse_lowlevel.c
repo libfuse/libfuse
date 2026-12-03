@@ -25,6 +25,7 @@
 #include "fuse_tsan_i.h"
 #if defined(__linux__)
 #include "mount_i_linux.h"
+#include <sys/sysmacros.h>
 #endif
 
 #include <pthread.h>
@@ -65,8 +66,15 @@
 #define O_CLOEXEC 0
 #endif
 
+#ifndef STATX_BASIC_STATS
+#define STATX_BASIC_STATS 0x000007ffU
+#endif
+
 #define PARAM(inarg) (((char *)(inarg)) + sizeof(*(inarg)))
 #define OFFSET_MAX 0x7fffffffffffffffLL
+
+/* fuse_open_out up to backing_id, a size that every kernel accepts */
+#define FUSE_COMPAT_OPEN_OUT_SIZE offsetof(struct fuse_open_out, backing_id_64)
 
 struct fuse_pollhandle {
 	uint64_t kh;
@@ -187,6 +195,29 @@ static void convert_stat(const struct stat *stbuf, struct fuse_attr *attr)
 	attr->atimensec = ST_ATIM_NSEC(stbuf);
 	attr->mtimensec = ST_MTIM_NSEC(stbuf);
 	attr->ctimensec = ST_CTIM_NSEC(stbuf);
+}
+
+static void convert_stat_statx(const struct stat *stbuf, struct fuse_statx *stx)
+{
+	stx->mask	= STATX_BASIC_STATS;
+	stx->blksize	= stbuf->st_blksize;
+	stx->nlink	= stbuf->st_nlink;
+	stx->uid	= stbuf->st_uid;
+	stx->gid	= stbuf->st_gid;
+	stx->mode	= stbuf->st_mode;
+	stx->ino	= stbuf->st_ino;
+	stx->size	= stbuf->st_size;
+	stx->blocks	= stbuf->st_blocks;
+	stx->atime.tv_sec  = stbuf->st_atime;
+	stx->atime.tv_nsec = ST_ATIM_NSEC(stbuf);
+	stx->mtime.tv_sec  = stbuf->st_mtime;
+	stx->mtime.tv_nsec = ST_MTIM_NSEC(stbuf);
+	stx->ctime.tv_sec  = stbuf->st_ctime;
+	stx->ctime.tv_nsec = ST_CTIM_NSEC(stbuf);
+	stx->rdev_major	= major(stbuf->st_rdev);
+	stx->rdev_minor	= minor(stbuf->st_rdev);
+	stx->dev_major	= major(stbuf->st_dev);
+	stx->dev_minor	= minor(stbuf->st_dev);
 }
 
 static void convert_attr(const struct fuse_setattr_in *attr, struct stat *stbuf)
@@ -644,7 +675,31 @@ int fuse_reply_create(fuse_req_t req, const struct fuse_entry_param *e,
 	fill_entry(earg, e);
 	fill_open(oarg, f);
 	return send_reply_ok(req, buf,
-			     entrysize + sizeof(struct fuse_open_out));
+			     entrysize + FUSE_COMPAT_OPEN_OUT_SIZE);
+}
+
+int fuse_reply_open_atomic(fuse_req_t req, const struct fuse_entry_param *e,
+			   const struct fuse_file_info *fi, int created)
+{
+	struct fuse_open_atomic_out arg;
+
+	memset(&arg, 0, sizeof(arg));
+	arg.nodeid = e->ino;
+	arg.generation = e->generation;
+	arg.entry_valid = calc_timeout_sec(e->entry_timeout);
+	arg.entry_valid_nsec = calc_timeout_nsec(e->entry_timeout);
+	arg.attr_valid = calc_timeout_sec(e->attr_timeout);
+	arg.attr_valid_nsec = calc_timeout_nsec(e->attr_timeout);
+	if (e->ino)
+		convert_stat_statx(&e->attr, &arg.stat);
+	if (fi) {
+		arg.flags |= FUSE_OPEN_ATOMIC_OPENED;
+		fill_open(&arg.open, fi);
+	}
+	if (created)
+		arg.flags |= FUSE_OPEN_ATOMIC_CREATED;
+
+	return send_reply_ok(req, &arg, sizeof(arg));
 }
 
 int fuse_reply_attr(fuse_req_t req, const struct stat *attr,
@@ -698,7 +753,7 @@ int fuse_reply_open(fuse_req_t req, const struct fuse_file_info *f)
 
 	memset(&arg, 0, sizeof(arg));
 	fill_open(&arg, f);
-	return send_reply_ok(req, &arg, sizeof(arg));
+	return send_reply_ok(req, &arg, FUSE_COMPAT_OPEN_OUT_SIZE);
 }
 
 static int do_fuse_reply_write(fuse_req_t req, size_t count)
@@ -1812,6 +1867,37 @@ static void do_create(fuse_req_t req, const fuse_ino_t nodeid,
 		payload = (char *)inarg + sizeof(struct fuse_open_in);
 
 	_do_create(req, nodeid, arg, payload);
+}
+
+static void _do_open_atomic(fuse_req_t req, const fuse_ino_t nodeid,
+			    const void *op_in, const void *in_payload)
+{
+	const struct fuse_open_atomic_in *arg = op_in;
+
+	if (req->se->op.open_atomic) {
+		const char *name = in_payload;
+		struct fuse_file_info fi;
+
+		memset(&fi, 0, sizeof(fi));
+		fi.flags = arg->flags;
+		req->ctx.umask = arg->umask;
+
+		if (req->se->conn.want_ext & FUSE_CAP_HANDLE_KILLPRIV_V2)
+			fi.kill_suidgid =
+				(arg->open_flags & FUSE_OPEN_KILL_SUIDGID) != 0;
+
+		req->se->op.open_atomic(req, nodeid, name, arg->mode, &fi);
+	} else {
+		fuse_reply_err(req, ENOSYS);
+	}
+}
+
+static void do_open_atomic(fuse_req_t req, const fuse_ino_t nodeid,
+			   const void *inarg)
+{
+	const struct fuse_open_atomic_in *arg = inarg;
+
+	_do_open_atomic(req, nodeid, arg, PARAM(arg));
 }
 
 static void _do_open(fuse_req_t req, const fuse_ino_t nodeid, const void *op_in,
@@ -3891,6 +3977,7 @@ static struct {
 	[FUSE_LSEEK]	   = { do_lseek,       "LSEEK"	     },
 	[FUSE_SYNCFS]	   = { do_syncfs,      "SYNCFS"      },
 	[FUSE_STATX]	   = { do_statx,       "STATX"	     },
+	[FUSE_OPEN_ATOMIC] = { do_open_atomic, "OPEN_ATOMIC" },
 	[CUSE_INIT]	   = { cuse_lowlevel_init, "CUSE_INIT"   },
 };
 
@@ -3948,6 +4035,7 @@ static struct {
 	[FUSE_LSEEK]		= { _do_lseek,		"LSEEK" },
 	[FUSE_SYNCFS]		= { _do_syncfs,		"SYNCFS" },
 	[FUSE_STATX]		= { _do_statx,		"STATX" },
+	[FUSE_OPEN_ATOMIC]	= { _do_open_atomic,	"OPEN_ATOMIC" },
 	[CUSE_INIT]		= { _cuse_lowlevel_init, "CUSE_INIT" },
 };
 
