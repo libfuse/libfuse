@@ -68,6 +68,9 @@
 #define PARAM(inarg) (((char *)(inarg)) + sizeof(*(inarg)))
 #define OFFSET_MAX 0x7fffffffffffffffLL
 
+/* fuse_open_out up to backing_id, a size that every kernel accepts */
+#define FUSE_COMPAT_OPEN_OUT_SIZE offsetof(struct fuse_open_out, backing_id_64)
+
 struct fuse_pollhandle {
 	uint64_t kh;
 	struct fuse_session *se;
@@ -644,7 +647,7 @@ int fuse_reply_create(fuse_req_t req, const struct fuse_entry_param *e,
 	fill_entry(earg, e);
 	fill_open(oarg, f);
 	return send_reply_ok(req, buf,
-			     entrysize + sizeof(struct fuse_open_out));
+			     entrysize + FUSE_COMPAT_OPEN_OUT_SIZE);
 }
 
 int fuse_reply_attr(fuse_req_t req, const struct stat *attr,
@@ -698,7 +701,7 @@ int fuse_reply_open(fuse_req_t req, const struct fuse_file_info *f)
 
 	memset(&arg, 0, sizeof(arg));
 	fill_open(&arg, f);
-	return send_reply_ok(req, &arg, sizeof(arg));
+	return send_reply_ok(req, &arg, FUSE_COMPAT_OPEN_OUT_SIZE);
 }
 
 static int do_fuse_reply_write(fuse_req_t req, size_t count)
