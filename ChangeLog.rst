@@ -67,6 +67,11 @@ Unreleased Changes
   ``nonseekable`` does not allow. See ``doc/README.stream`` for how the
   two differ.
 
+* New low-level ``open_atomic`` operation and ``fuse_reply_open_atomic()``
+  for FUSE_OPEN_ATOMIC (protocol 7.48), which looks up a name and opens or
+  creates the file with one request, in place of ``lookup`` followed by
+  ``open`` or ``create``.
+
 
 libfuse 3.18.0 (2025-12-18)
 ===========================

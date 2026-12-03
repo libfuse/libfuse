@@ -27,6 +27,14 @@ SIGQUIT blocked, so those signals no longer interrupt a syscall inside a
 callback. Both keep building and only show up at runtime, hence the tie to
 FUSE_USE_VERSION.
 
+New Operations
+--------------
+* ``open_atomic`` - Look up and open or create a file with one request
+
+New Functions
+-------------
+* ``fuse_reply_open_atomic()`` - Low-level reply function
+
 Changed Defaults
 ----------------
 * ``FUSE_CAP_AUTO_INVAL_DATA`` is no longer enabled by default, as it has a
