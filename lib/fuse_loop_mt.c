@@ -39,9 +39,6 @@
 #define FUSE_LOOP_MT_DEF_IDLE_THREADS -1 /* thread destruction is disabled
                                           * by default */
 
-/* an arbitrary large value that cannot be valid */
-#define FUSE_LOOP_MT_MAX_THREADS      (100U * 1000)
-
 struct fuse_worker {
 	struct fuse_worker *prev;
 	struct fuse_worker *next;

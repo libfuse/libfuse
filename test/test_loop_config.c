@@ -328,6 +328,32 @@ static void test_max_threads_unset(void)
 	PASS(name);
 }
 
+/*
+ * fuse_parse_cmdline() with -o max_threads=200000 fails and logs an error.
+ */
+static void test_cmdline_max_threads_too_large(void)
+{
+	const char *name = "cmdline_max_threads_too_large";
+	struct fuse_args args = FUSE_ARGS_INIT(0, NULL);
+	struct fuse_cmdline_opts opts;
+	int ret;
+
+	ret = fuse_opt_add_arg(&args, "test");
+	CHECK(name, ret == 0);
+	ret = fuse_opt_add_arg(&args, "-omax_threads=200000");
+	CHECK(name, ret == 0);
+
+	clear_log();
+	ret = fuse_parse_cmdline(&args, &opts);
+
+	CHECK(name, ret == -1);
+	CHECK(name, last_log_level == FUSE_LOG_ERR);
+	CHECK(name, strstr(last_log_msg, "max_threads") != NULL);
+
+	fuse_opt_free_args(&args);
+	PASS(name);
+}
+
 /* ------------------------------------------------------------------ */
 /* main                                                                */
 /* ------------------------------------------------------------------ */
@@ -348,6 +374,7 @@ int main(void)
 	test_v1_convert_default();
 	test_v1_convert_unset();
 	test_max_threads_unset();
+	test_cmdline_max_threads_too_large();
 
 	printf("All loop_config tests passed.\n");
 	return 0;

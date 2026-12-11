@@ -220,6 +220,12 @@ int fuse_parse_cmdline_312(struct fuse_args *args,
 			   fuse_helper_opt_proc) == -1)
 		return -1;
 
+	if (opts->max_threads > FUSE_LOOP_MT_MAX_THREADS) {
+		fuse_log(FUSE_LOG_ERR, "fuse: max_threads %u > max (%u)\n",
+			 opts->max_threads, FUSE_LOOP_MT_MAX_THREADS);
+		return -1;
+	}
+
 	/* *Linux*: if neither -o subtype nor -o fsname are specified,
 	   set subtype to program's basename.
 	   *FreeBSD*: if fsname is not specified, set to program's
