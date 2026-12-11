@@ -544,6 +544,19 @@ void fuse_loop_cfg_set_max_threads(struct fuse_loop_config *config,
 				   unsigned int value)
 {
 	/*
+	 * UINT_MAX is the fuse_parse_cmdline() default of max_idle_threads,
+	 * which fuse_loop_cfg_convert() passes in as max_threads.
+	 */
+	if (value == UINT_MAX)
+		value = FUSE_LOOP_MT_DEF_MAX_THREADS;
+
+	if (value > FUSE_LOOP_MT_MAX_THREADS) {
+		fuse_log(FUSE_LOG_ERR,
+			 "Ignoring invalid max threads value %u > max (%u).\n",
+			 value, FUSE_LOOP_MT_MAX_THREADS);
+		return;
+	}
+	/*
 	 * Warn if max_threads < max_idle_threads —
 	 * idle thread reaping would never trigger since the pool can never
 	 * exceed max_threads.
