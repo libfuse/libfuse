@@ -1,13 +1,19 @@
 # Compile helper programs
 td = []
 foreach prog: [ 'test_write_cache', 'test_setattr', 'test_api_30', 'hello',
-                'hello_ll' ]
+                'hello_ll', 'test_max_threads' ]
     td += executable(prog, prog + '.c',
                      include_directories: include_dirs,
                      link_with: [ libfuse ],
                      dependencies: thread_dep,
                      install: false)
 endforeach
+td += executable('test_max_threads_v1', 'test_max_threads.c',
+                 c_args: [ '-DTEST_LOOP_CONFIG_V1' ],
+                 include_directories: include_dirs,
+                 link_with: [ libfuse ],
+                 dependencies: thread_dep,
+                 install: false)
 td += executable('test_syscalls', 'test_syscalls.c',
                  include_directories: include_dirs,
                  install: false)

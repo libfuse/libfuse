@@ -63,7 +63,7 @@ struct fuse_mt {
 	int error;
 	int clone_fd;
 	int max_idle;
-	int max_threads;
+	unsigned int max_threads;
 };
 
 static struct fuse_chan *fuse_chan_new(int fd)
@@ -171,7 +171,8 @@ static void *fuse_do_work(void *data)
 
 		if (!isforget)
 			mt->numavail--;
-		if (mt->numavail == 0 && mt->numworker < mt->max_threads &&
+		if (mt->numavail == 0 &&
+		    (unsigned int) mt->numworker < mt->max_threads &&
 		    likely(READ_ONCE(se->got_init)))
 			fuse_loop_start_thread(mt);
 		pthread_mutex_unlock(&se->mt_lock);
