@@ -9,6 +9,7 @@
 
 #include "fuse_i.h"          /* internal struct fuse_loop_config (v2) */
 #include "fuse_lowlevel.h"
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -279,6 +280,54 @@ static void test_v1_convert_default(void)
 	PASS(name);
 }
 
+/*
+ * v1 max_idle_threads == UINT_MAX (option not given): convert() keeps the
+ * default max_threads and leaves idle reaping disabled.
+ */
+static void test_v1_convert_unset(void)
+{
+	const char *name = "v1_convert_unset";
+	struct fuse_loop_config *cfg = fuse_loop_cfg_create();
+	struct fuse_loop_config_v1 v1 = {
+		.max_idle_threads = UINT_MAX,
+		.clone_fd = 0,
+	};
+
+	if (cfg == NULL)
+		FAIL(name, "fuse_loop_cfg_create() failed");
+
+	clear_log();
+	fuse_loop_cfg_convert(cfg, &v1);
+
+	CHECK(name, cfg->max_threads == 10);
+	CHECK(name, cfg->max_idle_threads == -1);
+	CHECK(name, last_log_msg[0] == '\0');
+
+	fuse_loop_cfg_destroy(cfg);
+	PASS(name);
+}
+
+/*
+ * set_max_threads(UINT_MAX) leaves max_threads unchanged, no log message.
+ */
+static void test_max_threads_unset(void)
+{
+	const char *name = "max_threads_unset";
+	struct fuse_loop_config *cfg = fuse_loop_cfg_create();
+
+	if (cfg == NULL)
+		FAIL(name, "fuse_loop_cfg_create() failed");
+
+	clear_log();
+	fuse_loop_cfg_set_max_threads(cfg, UINT_MAX);
+
+	CHECK(name, cfg->max_threads == 10);
+	CHECK(name, last_log_msg[0] == '\0');
+
+	fuse_loop_cfg_destroy(cfg);
+	PASS(name);
+}
+
 /* ------------------------------------------------------------------ */
 /* main                                                                */
 /* ------------------------------------------------------------------ */
@@ -297,6 +346,8 @@ int main(void)
 	test_warn_idle_above_max();
 	test_v1_convert_sets_max_threads();
 	test_v1_convert_default();
+	test_v1_convert_unset();
+	test_max_threads_unset();
 
 	printf("All loop_config tests passed.\n");
 	return 0;
