@@ -538,14 +538,20 @@ static int do_lookup(fuse_ino_t parent, const char *name, fuse_entry_param *e)
 	return 0;
 }
 
+/* Fill 'e' as the entry of a missing name */
+static void set_negative_entry(fuse_entry_param *e)
+{
+	e->attr_timeout = fs.timeout;
+	e->entry_timeout = fs.timeout;
+	e->ino = e->attr.st_ino = 0;
+}
+
 static void sfs_lookup(fuse_req_t req, fuse_ino_t parent, const char *name)
 {
 	fuse_entry_param e{};
 	auto err = do_lookup(parent, name, &e);
 	if (err == ENOENT) {
-		e.attr_timeout = fs.timeout;
-		e.entry_timeout = fs.timeout;
-		e.ino = e.attr.st_ino = 0;
+		set_negative_entry(&e);
 		fuse_reply_entry(req, &e);
 	} else if (err) {
 		if (err == ENFILE || err == EMFILE)
@@ -1144,8 +1150,12 @@ static void sfs_create_open_flags(fuse_file_info *fi)
 	fi->noflush = (fs.timeout == 0 && (fi->flags & O_ACCMODE) == O_RDONLY);
 }
 
-static void sfs_create(fuse_req_t req, fuse_ino_t parent, const char *name,
-		       mode_t mode, fuse_file_info *fi)
+/*
+ * Create and open 'name' with fi->flags, set up 'fi' and look up the new
+ * entry in 'e'; returns an errno value
+ */
+static int do_create(fuse_req_t req, fuse_ino_t parent, const char *name,
+		     mode_t mode, fuse_file_info *fi, fuse_entry_param *e)
 {
 	Inode &inode_p = get_inode(parent);
 
@@ -1164,8 +1174,7 @@ static void sfs_create(fuse_req_t req, fuse_ino_t parent, const char *name,
 		if (err == ENFILE || err == EMFILE)
 			cerr << "ERROR: Reached maximum number of file descriptors."
 			     << endl;
-		fuse_reply_err(req, err);
-		return;
+		return err;
 	}
 
 	fi->fh = fd;
@@ -1174,23 +1183,20 @@ static void sfs_create(fuse_req_t req, fuse_ino_t parent, const char *name,
 		auto kill_err = drop_suidgid_fd(fd);
 		if (kill_err) {
 			close(fd);
-			fuse_reply_err(req, kill_err);
-			return;
+			return kill_err;
 		}
 	}
 
-	fuse_entry_param e;
-	auto err = do_lookup(parent, name, &e);
+	auto err = do_lookup(parent, name, e);
 	if (err) {
 		if (err == ENFILE || err == EMFILE)
 			cerr << "ERROR: Reached maximum number of file descriptors."
 			     << endl;
 		close(fd);
-		fuse_reply_err(req, err);
-		return;
+		return err;
 	}
 
-	Inode &inode = get_inode(e.ino);
+	Inode &inode = get_inode(e->ino);
 	{
 		lock_guard<mutex> g{ inode.m };
 		inode.nopen++;
@@ -1198,9 +1204,20 @@ static void sfs_create(fuse_req_t req, fuse_ino_t parent, const char *name,
 		sfs_create_open_flags(fi);
 
 		if (fs.passthrough)
-			do_passthrough_open(req, e.ino, fd, fi);
+			do_passthrough_open(req, e->ino, fd, fi);
 	}
-	fuse_reply_create(req, &e, fi);
+	return 0;
+}
+
+static void sfs_create(fuse_req_t req, fuse_ino_t parent, const char *name,
+		       mode_t mode, fuse_file_info *fi)
+{
+	fuse_entry_param e;
+	auto err = do_create(req, parent, name, mode, fi, &e);
+	if (err)
+		fuse_reply_err(req, err);
+	else
+		fuse_reply_create(req, &e, fi);
 }
 
 #ifdef O_TMPFILE
@@ -1320,7 +1337,8 @@ static void sfs_fsyncdir(fuse_req_t req, fuse_ino_t ino, int datasync,
 	fuse_reply_err(req, res == -1 ? errno : 0);
 }
 
-static void sfs_open(fuse_req_t req, fuse_ino_t ino, fuse_file_info *fi)
+/* Open inode 'ino' with fi->flags and set up 'fi'; returns an errno value */
+static int do_open(fuse_req_t req, fuse_ino_t ino, fuse_file_info *fi)
 {
 	Inode &inode = get_inode(ino);
 
@@ -1360,8 +1378,7 @@ static void sfs_open(fuse_req_t req, fuse_ino_t ino, fuse_file_info *fi)
 		if (err == ENFILE || err == EMFILE)
 			cerr << "ERROR: Reached maximum number of file descriptors."
 			     << endl;
-		fuse_reply_err(req, err);
-		return;
+		return err;
 	}
 
 	/* Outside inode.m: a lock must not span a syscall */
@@ -1369,8 +1386,7 @@ static void sfs_open(fuse_req_t req, fuse_ino_t ino, fuse_file_info *fi)
 		auto err = drop_suidgid_fd(fd);
 		if (err) {
 			close(fd);
-			fuse_reply_err(req, err);
-			return;
+			return err;
 		}
 	}
 
@@ -1384,7 +1400,16 @@ static void sfs_open(fuse_req_t req, fuse_ino_t ino, fuse_file_info *fi)
 		if (fs.passthrough)
 			do_passthrough_open(req, ino, fd, fi);
 	}
-	fuse_reply_open(req, fi);
+	return 0;
+}
+
+static void sfs_open(fuse_req_t req, fuse_ino_t ino, fuse_file_info *fi)
+{
+	auto err = do_open(req, ino, fi);
+	if (err)
+		fuse_reply_err(req, err);
+	else
+		fuse_reply_open(req, fi);
 }
 
 static void sfs_release(fuse_req_t req, fuse_ino_t ino, fuse_file_info *fi)
@@ -1415,6 +1440,61 @@ static void sfs_release(fuse_req_t req, fuse_ino_t ino, fuse_file_info *fi)
 
 	close(fi->fh);
 	fuse_reply_err(req, 0);
+}
+
+static void sfs_open_atomic(fuse_req_t req, fuse_ino_t parent, const char *name,
+			    mode_t mode, fuse_file_info *fi)
+{
+	auto flags = fi->flags;
+	fuse_entry_param e;
+	int err;
+
+	if (fs.debug)
+		cerr << "DEBUG: open_atomic(): name=" << name
+		     << ", parent=" << parent << endl;
+
+	/* An exclusive create tells a new file from an existing one */
+	if (flags & O_CREAT) {
+		fi->flags = flags | O_EXCL;
+		err = do_create(req, parent, name, mode, fi, &e);
+		if (!err) {
+			fuse_reply_open_atomic(req, &e, fi, 1);
+			return;
+		}
+		if (err != EEXIST || (flags & O_EXCL)) {
+			fuse_reply_err(req, err);
+			return;
+		}
+	}
+
+	fi->flags = flags & ~(O_CREAT | O_EXCL);
+	err = do_lookup(parent, name, &e);
+	if (err == ENOENT && !(flags & O_CREAT)) {
+		set_negative_entry(&e);
+		fuse_reply_open_atomic(req, &e, NULL, 0);
+		return;
+	}
+	if (err) {
+		if (err == ENFILE || err == EMFILE)
+			cerr << "ERROR: Reached maximum number of file descriptors."
+			     << endl;
+		fuse_reply_err(req, err);
+		return;
+	}
+
+	/* The kernel opens a file of another type after the reply */
+	if (!S_ISREG(e.attr.st_mode)) {
+		fuse_reply_open_atomic(req, &e, NULL, 0);
+		return;
+	}
+
+	err = do_open(req, e.ino, fi);
+	if (err) {
+		forget_one(e.ino, 1);
+		fuse_reply_err(req, err);
+		return;
+	}
+	fuse_reply_open_atomic(req, &e, fi, 0);
 }
 
 static void sfs_flush(fuse_req_t req, fuse_ino_t ino, fuse_file_info *fi)
@@ -1719,6 +1799,7 @@ static void assign_operations(fuse_lowlevel_ops &sfs_oper)
 	sfs_oper.tmpfile = sfs_tmpfile;
 #endif
 	sfs_oper.open = sfs_open;
+	sfs_oper.open_atomic = sfs_open_atomic;
 	sfs_oper.release = sfs_release;
 	sfs_oper.flush = sfs_flush;
 	sfs_oper.fsync = sfs_fsync;

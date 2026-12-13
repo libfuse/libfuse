@@ -425,3 +425,13 @@ kernel source as reference.
     - out_args[0]: Size of fuse_copy_file_range_out (8 bytes)
     - out_args[1]: Not used
     - out_args[2]: Not used
+
+54. FUSE_OPEN_ATOMIC (54)
+    - in_args[0]: Size of fuse_open_atomic_in (40 bytes)
+    - in_args[1]: Variable (file name, up to PATH_MAX)
+    - in_args[2]: Not used
+    - out_args[0]: Size of fuse_open_atomic_out (344 bytes)
+    - out_args[1]: Not used
+    - out_args[2]: Not used
+    - When FUSE_SECURITY_CTX is set (fc->init_security): Additional security context included in in_args, for O_CREAT.
+    - When FUSE_CREATE_SUPP_GROUP is set (fc->create_supp_group): Additional supplementary group information included in in_args, for O_CREAT.

@@ -1358,6 +1358,50 @@ struct fuse_lowlevel_ops {
 	 * @param ino the inode number
 	 */
 	void (*syncfs)(fuse_req_t req, fuse_ino_t ino);
+
+	/**
+	 * Look up a name and open or create it, with one request
+	 *
+	 * For open(2) of a name that is not in the kernel's cache, the
+	 * kernel sends this request in place of lookup followed by open or
+	 * create.
+	 *
+	 * fi->flags holds the open(2) flags, with O_TRUNC clear: the kernel
+	 * truncates with setattr after it checks permissions.  Reply as
+	 * follows:
+	 *
+	 * - O_CREAT | O_EXCL: create and open a regular file, and reply with
+	 *   'fi' and 'created' set, or reply EEXIST for an existing name.
+	 * - An existing regular file: open it and reply with 'fi', or reply
+	 *   with the entry only, and the kernel calls open() after it checks
+	 *   permissions.
+	 * - An existing file of another type: the entry only.
+	 * - A missing name with O_CREAT: create a regular file, open it, and
+	 *   reply with 'fi' and 'created' set.
+	 * - A missing name without O_CREAT: an entry with ino 0, as for
+	 *   lookup, or ENOENT.
+	 *
+	 * The kernel checks permissions after the reply.  With the
+	 * default_permissions mount option, the filesystem can therefore get
+	 * this request, followed by release(), for a file that the caller
+	 * may not open.
+	 *
+	 * If this request is answered with an error code of ENOSYS, the handler
+	 * is treated as not implemented (i.e., for this and future requests the
+	 * lookup(), open() and create() handlers will be called instead).
+	 *
+	 * Valid replies:
+	 *   fuse_reply_open_atomic
+	 *   fuse_reply_err
+	 *
+	 * @param req request handle
+	 * @param parent inode number of the parent directory
+	 * @param name the name to look up
+	 * @param mode file type and mode with which to create a new file
+	 * @param fi file information
+	 */
+	void (*open_atomic)(fuse_req_t req, fuse_ino_t parent, const char *name,
+			    mode_t mode, struct fuse_file_info *fi);
 };
 
 /**
@@ -1430,6 +1474,31 @@ int fuse_reply_entry(fuse_req_t req, const struct fuse_entry_param *e);
  */
 int fuse_reply_create(fuse_req_t req, const struct fuse_entry_param *e,
 		      const struct fuse_file_info *fi);
+
+/**
+ * Reply to an open_atomic request
+ *
+ * With 'fi', the reply says that the filesystem opened the file, and the
+ * same members of 'fi' are used as by fuse_reply_create().  With a NULL
+ * 'fi', the reply is the entry only.  An entry with e->ino 0 is a missing
+ * name, and takes a NULL 'fi'.  For an entry with nonzero e->ino, the reply
+ * carries e->attr as the basic statx attributes.  'created' is set only
+ * with 'fi', for a request with O_CREAT.
+ *
+ * Possible requests:
+ *   open_atomic
+ *
+ * Side effects:
+ *   increments the lookup count on success, for a nonzero e->ino
+ *
+ * @param req request handle
+ * @param e the entry parameters
+ * @param fi file information, or NULL if the file is not open
+ * @param created nonzero if this request created the file
+ * @return zero for success, -errno for failure to send reply
+ */
+int fuse_reply_open_atomic(fuse_req_t req, const struct fuse_entry_param *e,
+			   const struct fuse_file_info *fi, int created);
 
 /**
  * Reply with attributes
