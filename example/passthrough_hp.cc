@@ -1144,6 +1144,20 @@ static void sfs_create_open_flags(fuse_file_info *fi)
 	fi->noflush = (fs.timeout == 0 && (fi->flags & O_ACCMODE) == O_RDONLY);
 }
 
+/* Every open handle must pass here, or nopen underflows on release */
+static void inode_open(fuse_req_t req, Inode &inode, fuse_ino_t ino, int fd,
+		       fuse_file_info *fi)
+{
+	lock_guard<mutex> g{ inode.m };
+	inode.nopen++;
+
+	sfs_create_open_flags(fi);
+
+	fi->fh = fd;
+	if (fs.passthrough)
+		do_passthrough_open(req, ino, fd, fi);
+}
+
 static void sfs_create(fuse_req_t req, fuse_ino_t parent, const char *name,
 		       mode_t mode, fuse_file_info *fi)
 {
@@ -1168,8 +1182,6 @@ static void sfs_create(fuse_req_t req, fuse_ino_t parent, const char *name,
 		return;
 	}
 
-	fi->fh = fd;
-
 	if (fi->kill_suidgid) {
 		auto kill_err = drop_suidgid_fd(fd);
 		if (kill_err) {
@@ -1190,16 +1202,7 @@ static void sfs_create(fuse_req_t req, fuse_ino_t parent, const char *name,
 		return;
 	}
 
-	Inode &inode = get_inode(e.ino);
-	{
-		lock_guard<mutex> g{ inode.m };
-		inode.nopen++;
-
-		sfs_create_open_flags(fi);
-
-		if (fs.passthrough)
-			do_passthrough_open(req, e.ino, fd, fi);
-	}
+	inode_open(req, get_inode(e.ino), e.ino, fd, fi);
 	fuse_reply_create(req, &e, fi);
 }
 
@@ -1274,7 +1277,6 @@ static void sfs_tmpfile(fuse_req_t req, fuse_ino_t parent, mode_t mode,
 		return;
 	}
 
-	fi->fh = fd;
 	fuse_entry_param e;
 
 	int inode_fd = dup(fd);
@@ -1295,14 +1297,7 @@ static void sfs_tmpfile(fuse_req_t req, fuse_ino_t parent, mode_t mode,
 		return;
 	}
 
-	{
-		lock_guard<mutex> g{ inode->m };
-
-		sfs_create_open_flags(fi);
-
-		if (fs.passthrough)
-			do_passthrough_open(req, e.ino, fd, fi);
-	}
+	inode_open(req, *inode, e.ino, fd, fi);
 
 	fuse_reply_create(req, &e, fi);
 }
@@ -1374,16 +1369,7 @@ static void sfs_open(fuse_req_t req, fuse_ino_t ino, fuse_file_info *fi)
 		}
 	}
 
-	{
-		lock_guard<mutex> g{ inode.m };
-		inode.nopen++;
-
-		sfs_create_open_flags(fi);
-
-		fi->fh = fd;
-		if (fs.passthrough)
-			do_passthrough_open(req, ino, fd, fi);
-	}
+	inode_open(req, inode, ino, fd, fi);
 	fuse_reply_open(req, fi);
 }
 
