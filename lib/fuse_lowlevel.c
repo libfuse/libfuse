@@ -3066,6 +3066,7 @@ _do_init(fuse_req_t req, const fuse_ino_t nodeid, const void *op_in,
 	 */
 
 	se->conn.time_gran = 1;
+	se->conn.max_read = fuse_get_max_read(se->mo);
 
 	if (se->op.init) {
 		// Apply the first 32 bits of capable_ext to capable
