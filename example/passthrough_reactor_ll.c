@@ -70,6 +70,12 @@
 #define GET_SQE_TIMEOUT_MS 1000
 #define IORING_MAX_ENTRIES 32768
 
+/* Bounds the iovec array one merged SQE carries */
+#define PTRLL_MAX_MERGED_IOS 16
+
+/* Splits a 1 MiB direct write into several FUSE writes for -o merge_io */
+#define PTRLL_MAX_WRITE (128 * 1024)
+
 struct app_io_req {
 	/* FUSE request awaiting a reply */
 	fuse_req_t req;
@@ -83,7 +89,7 @@ struct app_io_req {
 	/* Attributes for inode and entry replies */
 	struct statx attr;
 
-	/* Target of statx, ftruncate or flock */
+	/* Target of statx, ftruncate, flock, read or write */
 	int fd;
 
 	/* Directory for lookup by name */
@@ -112,6 +118,26 @@ struct app_io_req {
 
 	/* Requested file size for ftruncate */
 	off_t length;
+
+	/* File position of a read or write */
+	off_t offset;
+
+	/* Byte count of a read or write */
+	size_t len;
+
+	/* Fixed buffer of a read or write, or -1 */
+	int zero_copy_index;
+
+	/* Queued request is a write, not a read */
+	bool write;
+
+	/* Write to an O_APPEND file, the offset is ignored */
+	bool append;
+
+	/* Requests of the run this leader submits, in offset order */
+	struct app_io_req *members[PTRLL_MAX_MERGED_IOS];
+	struct iovec iovs[PTRLL_MAX_MERGED_IOS];
+	unsigned int nr_members;
 };
 
 enum sqe_type { SQE_FUSE, SQE_UNDERLYING_FS, SQE_TEARDOWN, SQE_FREE };
@@ -129,6 +155,7 @@ struct reactor {
 	unsigned int			depth;
 	int				bufpool;
 	int				zero_copy;
+	int				merge_io;
 	unsigned int			flags;
 	unsigned int			threads_per_node;
 	struct reactor_thread		*threads;
@@ -146,6 +173,11 @@ struct reactor_thread {
 	bool				teardown;
 	unsigned int			underlying_fs_inflight;
 	struct app_io_req		*io_reqs;
+
+	/* Reads and writes of one reaped batch, at most one per entry */
+	struct app_io_req		**pending;
+	unsigned int			nr_pending;
+
 	struct app_user_data		*user_data;
 	SLIST_HEAD(, app_user_data)	free_user_data;
 	void				*pools;
@@ -161,6 +193,7 @@ static const struct fuse_opt reactor_opts[] = {
 	{ "io_uring_q_depth=%u", offsetof(struct reactor, depth), 0 },
 	{ "bufpool", offsetof(struct reactor, bufpool), 1 },
 	{ "zero_copy", offsetof(struct reactor, zero_copy), 1 },
+	{ "merge_io", offsetof(struct reactor, merge_io), 1 },
 	{ "threads_per_node=%u", offsetof(struct reactor, threads_per_node), 0 },
 	FUSE_OPT_END
 };
@@ -169,6 +202,7 @@ static void ptrll_help(void)
 {
 	printf("    -o bufpool            Use one payload pool per FUSE queue\n"
 	       "    -o zero_copy          Use fixed buffers for file I/O (implies bufpool)\n"
+	       "    -o merge_io           Merge contiguous reads and writes into one SQE\n"
 	       "    -o threads_per_node=N Reactor threads per NUMA node (default: %u)\n",
 	       DEFAULT_THREADS_PER_NODE);
 }
@@ -344,36 +378,40 @@ static char *ptrll_request_buffer(fuse_req_t req, size_t size)
 	return payload;
 }
 
+/* Holds a read or write back so that ptrll_submit_queued_ios() can merge it with its neighbours */
+static void ptrll_queue_for_merge(struct app_io_req *io_req, int fd, size_t size, off_t offset)
+{
+	struct lo_data *lo = lo_data(io_req->req);
+	int index = fuse_req_get_zero_copy_index(io_req->req);
+
+	io_req->fd = fd;
+	io_req->len = size;
+	io_req->offset = offset;
+	io_req->zero_copy_index = index;
+	if (index >= 0) {
+		if (lo->debug)
+			fuse_log(FUSE_LOG_DEBUG, "zero_copy %s index=%d\n",
+				 io_req->write ? "write" : "read", index);
+	} else {
+		io_req->payload = ptrll_request_buffer(io_req->req, size);
+	}
+	this_reactor->pending[this_reactor->nr_pending++] = io_req;
+}
+
 static void ptrll_read(fuse_req_t req, fuse_ino_t ino, size_t size,
 		       off_t offset, struct fuse_file_info *fi)
 {
 	struct app_io_req *io_req = ptrll_underlying_fs_request(req);
-	struct lo_data *lo = lo_data(req);
-	struct io_uring_sqe *sqe;
-	int index;
 
 	if (!io_req)
 		return lo_oper.read(req, ino, size, offset, fi);
-
-	index = fuse_req_get_zero_copy_index(req);
-	sqe = ptrll_underlying_fs_sqe(io_req, ptrll_reply_bytes);
-	if (index >= 0) {
-		if (lo->debug)
-			fuse_log(FUSE_LOG_DEBUG, "zero_copy read index=%d\n", index);
-		io_uring_prep_read_fixed(sqe, fi->fh, NULL, size, offset, index);
-	} else {
-		io_req->payload = ptrll_request_buffer(req, size);
-		io_uring_prep_read(sqe, fi->fh, io_req->payload, size, offset);
-	}
+	ptrll_queue_for_merge(io_req, fi->fh, size, offset);
 }
 
 static void ptrll_write(fuse_req_t req, fuse_ino_t ino, const char *buf,
 			size_t size, off_t offset, struct fuse_file_info *fi)
 {
 	struct app_io_req *io_req = ptrll_underlying_fs_request(req);
-	struct lo_data *lo = lo_data(req);
-	struct io_uring_sqe *sqe;
-	int index;
 
 	if (!io_req) {
 		struct fuse_bufvec input = FUSE_BUFVEC_INIT(size);
@@ -381,17 +419,160 @@ static void ptrll_write(fuse_req_t req, fuse_ino_t ino, const char *buf,
 		input.buf[0].mem = (void *)buf;
 		return lo_oper.write_buf(req, ino, &input, offset, fi);
 	}
+	io_req->write = true;
+	io_req->append = fi->flags & O_APPEND;
+	ptrll_queue_for_merge(io_req, fi->fh, size, offset);
+}
 
-	index = fuse_req_get_zero_copy_index(req);
-	sqe = ptrll_underlying_fs_sqe(io_req, ptrll_reply_written);
-	if (index >= 0) {
-		if (lo->debug)
-			fuse_log(FUSE_LOG_DEBUG, "zero_copy write index=%d\n", index);
-		io_uring_prep_write_fixed(sqe, fi->fh, NULL, size, offset, index);
-	} else {
-		io_req->payload = ptrll_request_buffer(req, size);
-		io_uring_prep_write(sqe, fi->fh, io_req->payload, size, offset);
+/*
+ * Replies to each request of a merged SQE with its share of @result, in
+ * offset order. Example: 3 reads of 128 KiB, result 300 KiB
+ * -> 128 KiB, 128 KiB, 44 KiB. An error goes to every request.
+ */
+static void ptrll_merged_complete(struct app_io_req *leader, int result)
+{
+	int bytes_left = result;
+
+	for (unsigned int member_idx = 0; member_idx < leader->nr_members; member_idx++) {
+		struct app_io_req *member = leader->members[member_idx];
+		int member_bytes = result;
+
+		if (result >= 0) {
+			member_bytes = bytes_left < (int)member->len ?
+				       bytes_left : (int)member->len;
+			bytes_left -= member_bytes;
+		}
+		if (member->write)
+			ptrll_reply_written(member, member_bytes);
+		else
+			ptrll_reply_bytes(member, member_bytes);
 	}
+}
+
+/* Sends one read or write as READ/WRITE, or READ_FIXED/WRITE_FIXED for zero-copy */
+static void ptrll_submit_single(struct app_io_req *io_req)
+{
+	struct io_uring_sqe *sqe = ptrll_underlying_fs_sqe(io_req, io_req->write ?
+							   ptrll_reply_written :
+							   ptrll_reply_bytes);
+	int index = io_req->zero_copy_index;
+
+	if (io_req->write && index >= 0)
+		io_uring_prep_write_fixed(sqe, io_req->fd, NULL, io_req->len, io_req->offset,
+					  index);
+	else if (io_req->write)
+		io_uring_prep_write(sqe, io_req->fd, io_req->payload, io_req->len,
+				    io_req->offset);
+	else if (index >= 0)
+		io_uring_prep_read_fixed(sqe, io_req->fd, NULL, io_req->len, io_req->offset,
+					 index);
+	else
+		io_uring_prep_read(sqe, io_req->fd, io_req->payload, io_req->len,
+				   io_req->offset);
+}
+
+/*
+ * Merges @nr_reqs contiguous requests into one READV or WRITEV: each
+ * request's payload buffer becomes one iovec entry of reqs[0], the leader.
+ * ptrll_merged_complete() replies to every request from the leader.
+ *
+ * @reqs: requests on the same fd and in the same direction, sorted by offset,
+ *	  each one starting where the previous one ends
+ * @nr_reqs: number of requests in @reqs, 2 to PTRLL_MAX_MERGED_IOS
+ */
+static void ptrll_merge_and_submit(struct app_io_req **reqs, unsigned int nr_reqs)
+{
+	struct app_io_req *leader = reqs[0];
+	struct io_uring_sqe *sqe = ptrll_underlying_fs_sqe(leader, ptrll_merged_complete);
+	int opcode = leader->write ? IORING_OP_WRITEV : IORING_OP_READV;
+
+	for (unsigned int req_idx = 0; req_idx < nr_reqs; req_idx++) {
+		leader->members[req_idx] = reqs[req_idx];
+		leader->iovs[req_idx] = (struct iovec) {
+			.iov_base	= reqs[req_idx]->payload,
+			.iov_len	= reqs[req_idx]->len,
+		};
+	}
+	leader->nr_members = nr_reqs;
+	if (lo_data(leader->req)->debug)
+		fuse_log(FUSE_LOG_DEBUG, "merged %u %s\n", nr_reqs,
+			 leader->write ? "writes" : "reads");
+	io_uring_prep_rw(opcode, sqe, leader->fd, leader->iovs, nr_reqs, leader->offset);
+}
+
+/* Orders queued requests by fd, then offset, so mergeable ones are adjacent */
+static int ptrll_merge_order(const void *left_ptr, const void *right_ptr)
+{
+	const struct app_io_req *left = *(struct app_io_req * const *)left_ptr;
+	const struct app_io_req *right = *(struct app_io_req * const *)right_ptr;
+
+	if (left->fd != right->fd)
+		return left->fd < right->fd ? -1 : 1;
+	if (left->offset != right->offset)
+		return left->offset < right->offset ? -1 : 1;
+	return 0;
+}
+
+/* Whether @next can go into the same vectored SQE as @prev */
+static bool ptrll_can_merge(const struct app_io_req *prev, const struct app_io_req *next)
+{
+	bool same_file = next->fd == prev->fd;
+	bool same_direction = next->write == prev->write;
+	bool next_starts_at_prev_end = next->offset == prev->offset + (off_t)prev->len;
+
+	/* a fixed buffer has no address to put in an iovec */
+	bool both_copied = prev->zero_copy_index < 0 && next->zero_copy_index < 0;
+
+	/* O_APPEND writes go to the end of file; the same fd means both have it */
+	bool uses_offset = !prev->append;
+
+	return same_file && same_direction && next_starts_at_prev_end &&
+	       both_copied && uses_offset;
+}
+
+/*
+ * Counts the requests at the start of @reqs that one SQE can carry: each one
+ * passes ptrll_can_merge() with the one before it, at most
+ * PTRLL_MAX_MERGED_IOS. Without -o merge_io every request goes alone.
+ */
+static unsigned int ptrll_mergeable_count(struct app_io_req **reqs, unsigned int nr_left)
+{
+	unsigned int count = 1;
+
+	if (!reactor.merge_io)
+		return 1;
+	while (count < nr_left && count < PTRLL_MAX_MERGED_IOS &&
+	       ptrll_can_merge(reqs[count - 1], reqs[count]))
+		count++;
+	return count;
+}
+
+/*
+ * Submits the reads and writes the handlers queued in this batch, each
+ * mergeable run as one SQE. Sorted by fd, then offset:
+ *
+ *   fd 5: r 0-128k | r 128k-256k | r 256k-384k | r 1M-1.1M    fd 7: w 0-4k
+ *         \______ one READV, 3 requests ______/   READ              WRITE
+ */
+static void ptrll_submit_queued_ios(void)
+{
+	struct app_io_req **pending = this_reactor->pending;
+	unsigned int nr_pending = this_reactor->nr_pending;
+	unsigned int nr_mergeable;
+
+	if (reactor.merge_io)
+		qsort(pending, nr_pending, sizeof(*pending), ptrll_merge_order);
+
+	for (unsigned int start = 0; start < nr_pending; start += nr_mergeable) {
+		struct app_io_req **reqs = &pending[start];
+
+		nr_mergeable = ptrll_mergeable_count(reqs, nr_pending - start);
+		if (nr_mergeable > 1)
+			ptrll_merge_and_submit(reqs, nr_mergeable);
+		else
+			ptrll_submit_single(reqs[0]);
+	}
+	this_reactor->nr_pending = 0;
 }
 
 static struct stat ptrll_basic_attributes(const struct statx *attr)
@@ -937,8 +1118,14 @@ static void ptrll_flock(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *f
 	ptrll_retry_flock(io_req, 0);
 }
 
+static void ptrll_init(void *userdata, struct fuse_conn_info *conn)
+{
+	lo_init(userdata, conn);
+	conn->max_write = PTRLL_MAX_WRITE;
+}
+
 static const struct fuse_lowlevel_ops reactor_ops = {
-	.init		= lo_init,
+	.init		= ptrll_init,
 	.destroy	= lo_destroy,
 	.lookup		= ptrll_lookup,
 	.mkdir		= ptrll_mkdir,
@@ -1124,6 +1311,7 @@ static void ptrll_event_loop(void)
 			reaped++;
 		}
 		io_uring_cq_advance(&this_reactor->ring, reaped);
+		ptrll_submit_queued_ios();
 	}
 }
 
@@ -1174,8 +1362,9 @@ static void *ptrll_thread(void *arg)
 	}
 
 	this_reactor->io_reqs = calloc(entries, sizeof(*this_reactor->io_reqs));
+	this_reactor->pending = calloc(entries, sizeof(*this_reactor->pending));
 	this_reactor->user_data = calloc(entries * 2 + 1, sizeof(*this_reactor->user_data));
-	if (!this_reactor->io_reqs || !this_reactor->user_data) {
+	if (!this_reactor->io_reqs || !this_reactor->pending || !this_reactor->user_data) {
 		this_reactor->error = -ENOMEM;
 		fuse_session_exit(reactor.se);
 		goto out;
@@ -1224,6 +1413,7 @@ static void *ptrll_thread(void *arg)
 		munmap(this_reactor->pools, this_reactor->pools_size);
 out:
 	free(this_reactor->io_reqs);
+	free(this_reactor->pending);
 	free(this_reactor->user_data);
 	return NULL;
 }
