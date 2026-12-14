@@ -1,0 +1,141 @@
+Application-owned io_uring for FUSE
+===================================
+
+API in include/fuse_uring.h, example in example/passthrough_reactor_ll.c.
+The application owns rings, threads, submissions and completions.
+
+API
+---
+
+  Call or hook                         when                  example caller
+  -----------------------------------  --------------------  -----------------------------
+  fuse_uring_use_app_rings()           before mount          ptrll_session_new()
+  fuse_uring_get_nr_queues()           before mount          ptrll_session_new()
+  fuse_uring_get_ring_flags()          before mount          ptrll_session_new()
+  fuse_session_exit_fd()               reactor start         ptrll_thread()
+  fuse_uring_get_max_payload()         after FUSE_INIT       ptrll_add_bufpool()
+  fuse_uring_prepare_queue()           after FUSE_INIT       ptrll_register_queue()
+  fuse_uring_add_bufpool()             with BUFPOOL flag     ptrll_add_bufpool()
+  fuse_uring_register_entry()          per entry             ptrll_register_queue()
+  fuse_uring_process_cqe()             per FUSE CQE          ptrll_process_cqe()
+  fuse_req_get_entry_userdata()        in a lowlevel op      ptrll_underlying_fs_request()
+  fuse_req_get_zero_copy_index()       in a lowlevel op      ptrll_queue_for_merge()
+  fi->io_uring_zero_copy               open/create reply     ptrll_reply_open()
+  ops.get_sqe                          hook, per reply       ptrll_fuse_sqe_get()
+  ops.alloc_payload_mem, free          hook, queue setup     ptrll_payload_mem_alloc()
+  fuse_req_get_payload()               in a lowlevel op      ptrll_request_buffer()
+
+Session, before FUSE_INIT
+-------------------------
+
+  struct fuse_uring_app_ops {
+	void *(*alloc_payload_mem)(void *app_ctx, unsigned int qid,
+				   size_t size, void **mem_handle);  /* optional */
+	void (*free_payload_mem)(void *app_ctx, unsigned int qid,
+				 void *mem, size_t size, void *mem_handle);
+	struct io_uring_sqe *(*get_sqe)(void *app_ctx, unsigned int qid,
+					struct fuse_ring_ent *fuse_ring_ent);
+  };
+
+  fuse_uring_use_app_rings(se, &ops, sizeof(ops));  /* app_ctx = userdata */
+  fuse_uring_get_nr_queues(se);
+  fuse_uring_get_ring_flags(se);	/* IORING_SETUP_SQE128 */
+  fuse_session_exit_fd(se);	/* eventfd, poll it on every ring */
+
+  main thread                           reactor thread, one per ring
+  -----------                           ----------------------------
+  fuse_uring_use_app_rings()
+  fuse_session_mount()
+  start reactors ---------------------> io_uring_queue_init(ring_flags)
+  fuse_session_loop()                   io_uring_register_files(fuse_fd)
+    /dev/fuse: FUSE_INIT                queue setup, below
+    /dev/fuse: non-ring requests        reactor loop, below
+
+Queue, on its owning thread, after mount
+----------------------------------------
+
+  int fuse_fd = fuse_session_fd(se);
+
+  io_uring_register_files(ring, &fuse_fd, 1);
+
+  struct fuse_uring_queue_params qp = {
+	.fuse_fd_index	= 0,
+	.max_entries	= 64,
+	.flags		= FUSE_URING_QUEUE_BUFPOOL | FUSE_URING_QUEUE_ZERO_COPY,
+	.zero_copy_base	= 0,	/* first of max_entries fixed-buffer slots */
+  };
+  fuse_uring_prepare_queue(se, qid, &qp);	/* -EAGAIN until INIT done */
+
+  struct fuse_uring_bufpool pool = {
+	.addr = addr, .size = size,	/* n * fuse_uring_get_max_payload() */
+	.buf_index = -1,		/* or registered buffer */
+  };
+  fuse_uring_add_bufpool(se, qid, &pool);	/* FUSE_URING_QUEUE_BUFPOOL */
+
+  fuse_uring_register_entry(se, qid, entry_userdata);  /* >= 1, -ENOSPC */
+
+  without FUSE_URING_QUEUE_BUFPOOL:
+    fuse_uring_prepare_queue()
+    fuse_uring_register_entry() -> ops.get_sqe() -> REGISTER SQE
+
+  with FUSE_URING_QUEUE_BUFPOOL:
+    fuse_uring_prepare_queue()
+    fuse_uring_add_bufpool()    -> ops.get_sqe() -> ADD_QUEUE SQE
+    fuse_uring_register_entry()    entry held back
+    ADD_QUEUE CQE   -> fuse_uring_process_cqe() -> ADD_BUFPOOL SQE
+    ADD_BUFPOOL CQE -> fuse_uring_process_cqe() -> REGISTER SQEs
+
+Request
+-------
+
+  struct app_user_data *ud = io_uring_cqe_get_data(cqe);
+
+  fuse_uring_process_cqe(ud->fuse_ring_ent, cqe);   /* -> lowlevel ops */
+  io_uring_cq_advance(ring, 1);
+
+  /* in a lowlevel op, e.g. read */
+  fuse_req_get_entry_userdata(req);
+  fuse_req_get_payload(req, &buf, &buf_size, &mem_handle);
+  fuse_req_get_zero_copy_index(req);	/* -1: copied I/O */
+  fuse_reply_buf(req, buf, bytes);	/* -> ops.get_sqe() */
+
+  /* open/create reply */
+  fi->io_uring_zero_copy = 1;
+
+  reactor thread                        libfuse, same thread
+  --------------                        --------------------
+  reap FUSE CQE ----------------------> fuse_uring_process_cqe()
+                                          ops.read(req)
+  submit read on source file <-----------
+  reap read CQE
+  fuse_reply_buf(req) ----------------> build reply header
+                                          ops.get_sqe(app_ctx, qid, fuse_ring_ent)
+  return SQE, user_data -> ud <----------
+                                        fill COMMIT_AND_FETCH
+  io_uring_submit() <-------------------
+
+Shutdown
+--------
+
+  /* exit eventfd fired: reap filesystem I/O, submit last replies */
+  io_uring_queue_exit(ring);
+
+  /* per cancelled FUSE SQE */
+  struct io_uring_cqe cqe = { .res = -ENOTCONN };
+
+  fuse_uring_process_cqe(ud->fuse_ring_ent, &cqe);
+  /* join all threads */
+  fuse_session_destroy(se);
+
+  fuse_session_exit()
+    write fuse_session_exit_fd() -----> exit poll CQE on every ring
+                                        fuse_uring_process_cqe(): new
+                                          requests dropped unanswered
+                                        reap until filesystem I/O done
+                                        submit last replies
+                                        io_uring_queue_exit()
+                                          cancels idle FUSE fetches, no CQE
+                                        fuse_uring_process_cqe(-ENOTCONN)
+                                          per cancelled fetch
+  join reactors <---------------------- thread exit
+  fuse_session_destroy()
