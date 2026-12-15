@@ -114,8 +114,14 @@ struct fuse_file_info {
 	 */
 	uint32_t stream : 1;
 
+	/**
+	 * Set in open or create to allow zero-copy reads and writes on
+	 * queues with FUSE_URING_QUEUE_ZERO_COPY.
+	 */
+	uint32_t io_uring_zero_copy : 1;
+
 	/** Padding.  Reserved for future use*/
-	uint32_t padding : 21;
+	uint32_t padding : 20;
 	uint32_t padding2 : 32;
 	uint32_t padding3 : 32;
 

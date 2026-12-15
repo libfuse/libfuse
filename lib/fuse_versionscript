@@ -262,6 +262,18 @@ FUSE_3.19 {
 
 		fuse_session_loop_319;
 		fuse_loop_319;
+
+		fuse_uring_use_app_rings;
+		fuse_session_exit_fd;
+		fuse_req_get_zero_copy_index;
+		fuse_req_get_entry_userdata;
+		fuse_uring_add_bufpool;
+		fuse_uring_register_entry;
+		fuse_uring_get_max_payload;
+		fuse_uring_get_nr_queues;
+		fuse_uring_get_ring_flags;
+		fuse_uring_prepare_queue;
+		fuse_uring_process_cqe;
 } FUSE_3.18;
 
 # Local Variables:

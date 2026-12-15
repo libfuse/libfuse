@@ -35,3 +35,67 @@ Requirements:
 Build Dependencies:
 - liburing (for io_uring support)
 - meson build system with option: -Denable-io-uring=true
+
+Application-owned rings
+  - See README.fuse-io-uring-app-owned for queue setup and request handling
+
+Blocking locks on io_uring
+
+  - Applies when the kernel forwards lock requests to the filesystem
+  - Blocking flock() without LOCK_NB reaches the .flock callback
+  - Blocking fcntl(F_SETLKW) reaches the .setlk callback with sleep set
+  - Both use FUSE_SETLKW and keep the caller waiting for the reply
+
+Deferred replies
+
+  - On /dev/fuse, the filesystem can keep fuse_req_t and return immediately
+  - The worker can serve the unlock before the filesystem calls fuse_reply_err()
+  - On io_uring, returning also frees the thread but retains the FUSE entry
+
+Deadlock when lock waiters occupy every entry on the unlock's FUSE queue
+
+  - Each pending lock holds its entry until the kernel receives the reply
+  - The kernel cannot deliver the unlock without a free entry
+  - The filesystem cannot grant the locks until it processes the unlock
+  - Retrying locks on a timer frees no entries
+
+  Example with io_uring_q_depth=1 and flock() forwarded to userspace
+    - Two processes with separate opens of the same file
+    - Both processes on the same CPU, so both use the same FUSE queue
+
+  Process A          FUSE kernel          Passthrough reactor
+      |                   |                  |
+      |-- LOCK_EX ------->|----------------->|
+      |<------------------|------- success --|
+      |                   |                  |
+  Process B               |                  |
+      |-- LOCK_EX ------->|----------------->|
+      |                   |                  | EWOULDBLOCK
+      |                   |                  | Retry on timer
+      |                   |                  | Entry occupied
+  Process A               |                  |
+      |-- LOCK_UN ------->|                  |
+      |                   | No free entry    |
+      |                   | Unlock queued    |
+      |                   |                  |
+      |   BLOCKED         |                  | Still retrying
+
+  Missing protocol support
+    - No pending reply that releases the entry while the caller waits
+    - No later notification to wake the caller when the lock becomes available
+
+Lock helper thread
+
+  - io_uring has no lock op, flock() and fcntl() block the reactor
+  - Reactor sends the lock request to a helper thread over a socketpair
+  - Helper calls flock() or fcntl(F_OFD_SETLKW) and may block
+  - Reactor receives the result with IORING_OP_RECV, then replies
+  - POSIX locks per lock_owner need one process per owner, as in ulockmgr
+  - Keeps the reactor running, the waiter still holds its FUSE entry
+
+  Reactor                 Helper thread
+      |-- fd, op ----------->|
+      |   serve other        | flock() blocks
+      |   requests           |
+      |<-- result -----------|
+      | fuse_reply_err()     |

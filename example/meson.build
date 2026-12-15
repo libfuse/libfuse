@@ -4,7 +4,9 @@ examples = [ 'passthrough', 'passthrough_fh',
              'ioctl', 'ioctl_ll', 'cuse', 'cuse_client' ]
 
 if not platform.endswith('bsd') and platform != 'dragonfly'
-    examples += [ 'passthrough_ll' ]
+    executable('passthrough_ll', ['passthrough_ll.c', 'passthrough_ll_common.c'],
+               dependencies: [ libfuse_dep ],
+               install: false)
 
     if private_cfg.get('HAVE_CUSTOM_IO', false)
         examples += [ 'hello_ll_uds' ]
@@ -61,6 +63,18 @@ foreach ex : threaded_examples
                dependencies: [ thread_dep, libfuse_dep ],
                install: false)
 endforeach
+
+if private_cfg.get('HAVE_URING', false) and cc.has_header('sys/queue.h')
+    reactor_args = []
+    if cc.has_header_symbol('liburing.h', 'io_uring_prep_ftruncate',
+                            args: ['-D_GNU_SOURCE'], dependencies: [liburing])
+        reactor_args += ['-DHAVE_URING_FTRUNCATE']
+    endif
+    executable('passthrough_reactor_ll', ['passthrough_reactor_ll.c', 'passthrough_ll_common.c'],
+               c_args: reactor_args,
+               dependencies: [ thread_dep, libfuse_dep, liburing ],
+               install: false)
+endif
 
 if platform != 'dragonfly' and add_languages('cpp', native : false, required : false)
     executable('passthrough_hp', 'passthrough_hp.cc',
