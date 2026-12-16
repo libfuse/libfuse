@@ -262,6 +262,11 @@ FUSE_3.19 {
 
 		fuse_session_loop_319;
 		fuse_loop_319;
+
+		fuse_ext_map_populate;
+		fuse_passthrough_v2_open;
+		fuse_passthrough_v2_close;
+		fuse_req_session;
 } FUSE_3.18;
 
 # Local Variables:
