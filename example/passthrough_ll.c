@@ -1000,7 +1000,8 @@ static void lo_write_buf(fuse_req_t req, fuse_ino_t ino,
 	ssize_t res;
 	struct fuse_bufvec out_buf = FUSE_BUFVEC_INIT(fuse_buf_size(in_buf));
 
-	out_buf.buf[0].flags = FUSE_BUF_IS_FD | FUSE_BUF_FD_SEEK;
+	out_buf.buf[0].flags = FUSE_BUF_IS_FD | FUSE_BUF_FD_SEEK |
+			       FUSE_BUF_FD_RETRY;
 	out_buf.buf[0].fd = fi->fh;
 	out_buf.buf[0].pos = off;
 
@@ -1008,9 +1009,16 @@ static void lo_write_buf(fuse_req_t req, fuse_ino_t ino,
 		fuse_log(FUSE_LOG_DEBUG, "lo_write(ino=%" PRIu64 ", size=%zd, off=%jd)\n",
 			ino, out_buf.buf[0].size, (intmax_t) off);
 
+	errno = 0;
 	res = fuse_buf_copy(&out_buf, in_buf, 0);
 	if(res < 0)
 		fuse_reply_err(req, -res);
+	else if ((size_t) res < fuse_buf_size(in_buf))
+		/*
+		 * The kernel's write-back cache takes a short write as
+		 * complete and would lose the rest without an error.
+		 */
+		fuse_reply_err(req, errno ? errno : EIO);
 	else
 		fuse_reply_write(req, (size_t) res);
 }
