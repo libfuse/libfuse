@@ -19,6 +19,7 @@
 #include "fuse_opt.h"
 #include "fuse_misc.h"
 #include "fuse_kernel.h"
+#include "node_slab.h"
 #include "util.h"
 
 #include <stdint.h>
@@ -39,14 +40,7 @@
 #include <sys/param.h>
 #include <sys/uio.h>
 #include <sys/time.h>
-#include <sys/mman.h>
 #include <sys/file.h>
-
-#define FUSE_NODE_SLAB 1
-
-#ifndef MAP_ANONYMOUS
-#undef FUSE_NODE_SLAB
-#endif
 
 #ifndef RENAME_EXCHANGE
 #define RENAME_EXCHANGE		(1 << 1)	/* Exchange source and dest */
@@ -100,12 +94,6 @@ struct list_head {
 	struct list_head *prev;
 };
 
-struct node_slab {
-	struct list_head list;  /* must be the first member */
-	struct list_head freelist;
-	int used;
-};
-
 struct fuse {
 	struct fuse_session *se;
 	struct node_table name_table;
@@ -119,9 +107,7 @@ struct fuse {
 	int intr_installed;
 	struct fuse_fs *fs;
 	struct lock_queue_element *lockq;
-	int pagesize;
-	struct list_head partial_slabs;
-	struct list_head full_slabs;
+	struct fuse_node_slab_pool node_slab;
 	pthread_t prune_thread;
 };
 
@@ -353,11 +339,6 @@ static void init_list_head(struct list_head *list)
 	list->prev = list;
 }
 
-static int list_empty(const struct list_head *head)
-{
-	return head->next == head;
-}
-
 static void list_add(struct list_head *new, struct list_head *prev,
 		     struct list_head *next)
 {
@@ -365,11 +346,6 @@ static void list_add(struct list_head *new, struct list_head *prev,
 	new->next = next;
 	new->prev = prev;
 	prev->next = new;
-}
-
-static inline void list_add_head(struct list_head *new, struct list_head *head)
-{
-	list_add(new, head, head->next);
 }
 
 static inline void list_add_tail(struct list_head *new, struct list_head *head)
@@ -404,118 +380,15 @@ static size_t get_node_size(struct fuse *f)
 		return sizeof(struct node);
 }
 
-#ifdef FUSE_NODE_SLAB
-static struct node_slab *list_to_slab(struct list_head *head)
-{
-	return (struct node_slab *) head;
-}
-
-static struct node_slab *node_to_slab(struct fuse *f, struct node *node)
-{
-	return (struct node_slab *) (((uintptr_t) node) & ~((uintptr_t) f->pagesize - 1));
-}
-
-static int alloc_slab(struct fuse *f)
-{
-	void *mem;
-	struct node_slab *slab;
-	char *start;
-	size_t num;
-	size_t i;
-	size_t node_size = get_node_size(f);
-
-	mem = mmap(NULL, f->pagesize, PROT_READ | PROT_WRITE,
-		   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-
-	if (mem == MAP_FAILED)
-		return -1;
-
-	slab = mem;
-	init_list_head(&slab->freelist);
-	slab->used = 0;
-	num = (f->pagesize - sizeof(struct node_slab)) / node_size;
-
-	start = (char *) mem + f->pagesize - num * node_size;
-	for (i = 0; i < num; i++) {
-		struct list_head *n;
-
-		n = (struct list_head *) (start + i * node_size);
-		list_add_tail(n, &slab->freelist);
-	}
-	list_add_tail(&slab->list, &f->partial_slabs);
-
-	return 0;
-}
-
 static struct node *alloc_node(struct fuse *f)
 {
-	struct node_slab *slab;
-	struct list_head *node;
-
-	if (list_empty(&f->partial_slabs)) {
-		int res = alloc_slab(f);
-		if (res != 0)
-			return NULL;
-	}
-	slab = list_to_slab(f->partial_slabs.next);
-	slab->used++;
-	node = slab->freelist.next;
-	list_del(node);
-	if (list_empty(&slab->freelist)) {
-		list_del(&slab->list);
-		list_add_tail(&slab->list, &f->full_slabs);
-	}
-	memset(node, 0, sizeof(struct node));
-
-	return (struct node *) node;
-}
-
-static int free_slab(struct fuse *f, struct node_slab *slab)
-{
-	int res;
-
-	list_del(&slab->list);
-	res = munmap(slab, f->pagesize);
-	if (res == -1) {
-		fuse_log(FUSE_LOG_WARNING,
-			 "fuse warning: munmap(%p) failed: %s\n",
-			 slab, strerror(errno));
-		return -1;
-	}
-	return 0;
+	return (struct node *)fuse_node_slab_alloc(&f->node_slab);
 }
 
 static void free_node_mem(struct fuse *f, struct node *node)
 {
-	struct node_slab *slab = node_to_slab(f, node);
-	struct list_head *n = (struct list_head *) node;
-
-	slab->used--;
-	if (slab->used) {
-		if (list_empty(&slab->freelist)) {
-			list_del(&slab->list);
-			list_add_head(&slab->list, &f->partial_slabs);
-		}
-		list_add_head(n, &slab->freelist);
-	} else {
-		if (free_slab(f, slab) != 0) {
-			list_add_head(n, &slab->freelist);
-			list_add_tail(&slab->list, &f->partial_slabs);
-		}
-	}
+	fuse_node_slab_free(&f->node_slab, node);
 }
-#else
-static struct node *alloc_node(struct fuse *f)
-{
-	return (struct node *) calloc(1, get_node_size(f));
-}
-
-static void free_node_mem(struct fuse *f, struct node *node)
-{
-	(void) f;
-	free(node);
-}
-#endif
 
 static size_t id_hash(struct fuse *f, fuse_ino_t ino)
 {
@@ -2656,6 +2529,57 @@ void fuse_fs_init(struct fuse_fs *fs, struct fuse_conn_info *conn,
 
 static int fuse_init_intr_signal(int signum, int *installed);
 
+static void init_root_node(struct fuse *f, struct node *root)
+{
+	if (lru_enabled(f)) {
+		struct node_lru *lnode = node_lru(root);
+
+		init_list_head(&lnode->lru);
+	}
+
+	strcpy(root->inline_name, "/");
+	root->name = root->inline_name;
+	root->parent = NULL;
+	root->nodeid = FUSE_ROOT_ID;
+	inc_nlookup(root);
+	hash_id(f, root);
+}
+
+static void sync_node_slab_size(struct fuse *f)
+{
+	size_t want_size = get_node_size(f);
+	struct node *old_root;
+	struct node *new_root;
+
+	pthread_mutex_lock(&f->lock);
+	if (want_size == f->node_slab.node_size) {
+		pthread_mutex_unlock(&f->lock);
+		return;
+	}
+
+	if (f->id_table.use != 1) {
+		fuse_log(FUSE_LOG_ERR,
+			 "fuse: cannot resize node slab with %zu active nodes\n",
+			 f->id_table.use);
+		abort();
+	}
+
+	old_root = get_node(f, FUSE_ROOT_ID);
+	unhash_id(f, old_root);
+	free_node(f, old_root);
+	fuse_node_slab_destroy(&f->node_slab);
+
+	fuse_node_slab_init(&f->node_slab, want_size);
+	new_root = alloc_node(f);
+	if (new_root == NULL) {
+		fuse_log(FUSE_LOG_ERR,
+			 "fuse: failed to reallocate root node\n");
+		abort();
+	}
+	init_root_node(f, new_root);
+	pthread_mutex_unlock(&f->lock);
+}
+
 static void fuse_lib_init(void *data, struct fuse_conn_info *conn)
 {
 	struct fuse *f = (struct fuse *) data;
@@ -2663,6 +2587,7 @@ static void fuse_lib_init(void *data, struct fuse_conn_info *conn)
 	fuse_create_context(f);
 	fuse_set_feature_flag(conn, FUSE_CAP_EXPORT_SUPPORT);
 	fuse_fs_init(f->fs, conn, &f->conf);
+	sync_node_slab_size(f);
 
 	if (f->conf.intr) {
 		if (fuse_init_intr_signal(f->conf.intr_signal,
@@ -5128,9 +5053,7 @@ struct fuse *_fuse_new_31(struct fuse_args *args,
 		llop.setlk = NULL;
 	}
 
-	f->pagesize = getpagesize();
-	init_list_head(&f->partial_slabs);
-	init_list_head(&f->full_slabs);
+	fuse_node_slab_init(&f->node_slab, get_node_size(f));
 	init_list_head(&f->lru_table);
 
 	if (f->conf.modules) {
@@ -5186,17 +5109,7 @@ struct fuse *_fuse_new_31(struct fuse_args *args,
 		fuse_log(FUSE_LOG_ERR, "fuse: memory allocation failed\n");
 		goto out_free_id_table;
 	}
-	if (lru_enabled(f)) {
-		struct node_lru *lnode = node_lru(root);
-		init_list_head(&lnode->lru);
-	}
-
-	strcpy(root->inline_name, "/");
-	root->name = root->inline_name;
-	root->parent = NULL;
-	root->nodeid = FUSE_ROOT_ID;
-	inc_nlookup(root);
-	hash_id(f, root);
+	init_root_node(f, root);
 
 	return f;
 
@@ -5324,16 +5237,7 @@ void fuse_destroy(struct fuse *f)
 			f->id_table.use--;
 		}
 	}
-#ifdef FUSE_NODE_SLAB
-	while (!list_empty(&f->partial_slabs)) {
-		struct node_slab *slab = list_to_slab(f->partial_slabs.next);
-
-		assert(slab->used == 0);
-		free_slab(f, slab);
-	}
-#endif
-	assert(list_empty(&f->partial_slabs));
-	assert(list_empty(&f->full_slabs));
+	fuse_node_slab_destroy(&f->node_slab);
 
 	while (fuse_modules) {
 		fuse_put_module(fuse_modules);
