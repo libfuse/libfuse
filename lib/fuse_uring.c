@@ -872,10 +872,9 @@ static int fuse_uring_register_ent(struct fuse_ring_queue *queue,
 		ent->iov[1].iov_len = 0;
 	} else {
 		/*
-		 * The slot, not req_payload_sz: REGISTER rejects an iov below
-		 * the payload size the kernel derived, which rounds max_write
-		 * up to a page. The entry still only ever carries
-		 * req_payload_sz of it.
+		 * The whole slot: REGISTER rejects an iov below the payload
+		 * size the kernel derived, which rounds max_write up to a
+		 * page.
 		 */
 		ent->iov[1].iov_base = ent->op_payload;
 		ent->iov[1].iov_len = queue->ring_pool->payload_chunk_sz;
@@ -991,7 +990,11 @@ static struct fuse_ring_pool *fuse_create_ring(struct fuse_session *se)
 
 	fuse_ring->nr_queues = nr_queues;
 	fuse_ring->queue_depth = se->uring.q_depth;
-	fuse_ring->max_req_payload_sz = payload_sz;
+	/*
+	 * Not max_write: a READ can ask for up to max_pages pages, more than
+	 * max_write when that is not a multiple of a page.
+	 */
+	fuse_ring->max_req_payload_sz = chunk_sz;
 	fuse_ring->payload_chunk_sz = chunk_sz;
 	fuse_ring->queue_mem_size = queue_sz;
 	fuse_ring->single_issuer = se->conn.io_uring_single_issuer;
