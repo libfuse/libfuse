@@ -25,6 +25,9 @@ td += executable('test_signals', 'test_signals.c',
 td += executable('test_abi', 'test_abi.c',
                  dependencies: [ libfuse_dep ],
                  install: false)
+td += executable('test_receive_buf', 'test_receive_buf.c',
+                 include_directories: include_dirs,
+                 install: false)
 
 if meson.is_subproject()
 	# Skipped rather than run: the tests mount filesystems, which is not
