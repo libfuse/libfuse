@@ -48,6 +48,9 @@
 #undef FUSE_NODE_SLAB
 #endif
 
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE	(1 << 0)	/* Don't overwrite target */
+#endif
 #ifndef RENAME_EXCHANGE
 #define RENAME_EXCHANGE		(1 << 1)	/* Exchange source and dest */
 #endif
@@ -3098,6 +3101,17 @@ static void fuse_lib_rename(fuse_req_t req, fuse_ino_t olddir,
 	struct node *wnode1;
 	struct node *wnode2;
 	int err;
+
+	if (olddir == newdir && strcmp(oldname, newname) == 0) {
+		/*
+		 * A name renamed onto itself, as rename(2) does: nothing to
+		 * do. The kernel sends this when it found the target's dentry
+		 * stale (issue #1686); get_path2() would wait for its own
+		 * lock forever.
+		 */
+		reply_err(req, (flags & RENAME_NOREPLACE) ? -EEXIST : 0);
+		return;
+	}
 
 	err = get_path2(f, olddir, oldname, newdir, newname,
 			&oldpath, &newpath, &wnode1, &wnode2);

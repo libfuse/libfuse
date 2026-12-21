@@ -44,6 +44,9 @@ td += executable('test_secctx_splice', 'test_secctx_splice.c',
 td += executable('test_stream', 'test_stream.c',
                  dependencies: [ libfuse_dep, thread_dep ],
                  install: false)
+td += executable('test_rename_self', 'test_rename_self.c',
+                 dependencies: [ libfuse_dep ],
+                 install: false)
 td += executable('test_loop_config', 'test_loop_config.c',
                  include_directories: include_dirs,
                  link_with: [ libfuse ],
