@@ -522,6 +522,7 @@ static struct fuse_ring_pool *fuse_create_ring(struct fuse_session *se)
 	struct fuse_ring_pool *fuse_ring = NULL;
 	const size_t nr_queues = get_nprocs_conf();
 	size_t payload_sz = se->bufsize - FUSE_BUFFER_HEADER_SIZE;
+	const size_t page_sz = sysconf(_SC_PAGESIZE);
 	size_t queue_sz;
 
 	if (se->debug)
@@ -544,7 +545,11 @@ static struct fuse_ring_pool *fuse_create_ring(struct fuse_session *se)
 	fuse_ring->se = se;
 	fuse_ring->nr_queues = nr_queues;
 	fuse_ring->queue_depth = se->uring.q_depth;
-	fuse_ring->max_req_payload_sz = payload_sz;
+	/*
+	 * Not max_write: a READ can ask for up to max_pages pages, more than
+	 * max_write when that is not a multiple of a page.
+	 */
+	fuse_ring->max_req_payload_sz = ROUND_UP(payload_sz, page_sz);
 	fuse_ring->queue_mem_size = queue_sz;
 
 	/*
