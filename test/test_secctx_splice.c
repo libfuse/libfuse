@@ -8,7 +8,7 @@
  * security context. Under valgrind or ASan this catches an extension parse
  * that walks past the header allocation.
  *
- * This program can be distributed under the terms of the GNU LGPLv2.
+ * This program can be distributed under the terms of the GNU GPLv2.
  * See the file GPL2.txt
  */
 

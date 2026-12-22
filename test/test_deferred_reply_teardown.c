@@ -6,7 +6,7 @@
  * deferred past the start of session teardown must keep the ring alive until
  * the application finally replies (ref_cnt drops back to 1).
  *
- * This program can be distributed under the terms of the GNU LGPLv2.
+ * This program can be distributed under the terms of the GNU GPLv2.
  * See the file GPL2.txt
  */
 
