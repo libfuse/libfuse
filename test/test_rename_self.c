@@ -85,7 +85,8 @@ static int request(struct fuse_session *se, uint32_t opcode, uint64_t nodeid,
 	ssize_t res;
 
 	if (size > sizeof(in.b) - sizeof(in.h)) {
-		fprintf(stderr, "opcode %u: the request is too large\n", opcode);
+		fprintf(stderr, "%s: opcode %u: %zu bytes do not fit\n", __func__,
+			opcode, size);
 		exit(1);
 	}
 	memset(&in.h, 0, sizeof(in.h));
@@ -117,7 +118,7 @@ static int rename_f(struct fuse_session *se, const char *newname)
 	size_t len = strlen(newname) + 1;
 
 	if (len > sizeof(in) - sizeof(arg) - 2) {
-		fprintf(stderr, "rename_f: \"%s\" is too long\n", newname);
+		fprintf(stderr, "%s: \"%s\" is too long\n", __func__, newname);
 		exit(1);
 	}
 	memcpy(in, &arg, sizeof(arg));
