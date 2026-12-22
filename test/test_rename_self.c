@@ -84,6 +84,10 @@ static int request(struct fuse_session *se, uint32_t opcode, uint64_t nodeid,
 	struct fuse_buf buf;
 	ssize_t res;
 
+	if (size > sizeof(in.b) - sizeof(in.h)) {
+		fprintf(stderr, "opcode %u: the request is too large\n", opcode);
+		exit(1);
+	}
 	memset(&in.h, 0, sizeof(in.h));
 	in.h.len = sizeof(in.h) + size;
 	in.h.opcode = opcode;
@@ -112,6 +116,10 @@ static int rename_f(struct fuse_session *se, const char *newname)
 	unsigned char in[sizeof(arg) + 8];
 	size_t len = strlen(newname) + 1;
 
+	if (len > sizeof(in) - sizeof(arg) - 2) {
+		fprintf(stderr, "rename_f: \"%s\" is too long\n", newname);
+		exit(1);
+	}
 	memcpy(in, &arg, sizeof(arg));
 	memcpy(in + sizeof(arg), "f", 2);
 	memcpy(in + sizeof(arg) + 2, newname, len);
