@@ -3656,6 +3656,13 @@ void fuse_session_process_buf_internal(struct fuse_session *se,
 		in = buf->mem;
 	}
 
+	/* without a full header there is no request ID to reply to */
+	if (unlikely(buf->size < sizeof(struct fuse_in_header))) {
+		fuse_log(FUSE_LOG_ERR, "fuse: short request: %zu bytes\n",
+			 buf->size);
+		goto clear_pipe;
+	}
+
 	trace_request_process(in->opcode, in->unique);
 
 	if (se->debug) {
