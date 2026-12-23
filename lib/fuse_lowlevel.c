@@ -4530,11 +4530,7 @@ void fuse_buf_free(struct fuse_buf *buf)
 	if (buf->mem == NULL)
 		return;
 
-	size_t write_header_sz =
-		sizeof(struct fuse_in_header) + sizeof(struct fuse_write_in);
-
-	char *ptr = (char *)buf->mem - pagesize + write_header_sz;
-	free(ptr);
+	free((char *)buf->mem - fuse_receive_buf_offset(pagesize));
 	buf->mem = NULL;
 }
 
@@ -4543,26 +4539,21 @@ void fuse_buf_free(struct fuse_buf *buf)
  */
 static void *buf_alloc(size_t size, bool internal)
 {
-	/*
-	 * For libfuse internal caller add in alignment. That cannot be done
-	 * for an external caller, as it is not guaranteed that the external
-	 * caller frees the raw pointer.
-	 */
-	if (internal) {
-		size_t write_header_sz = sizeof(struct fuse_in_header) +
-					 sizeof(struct fuse_write_in);
-		size_t new_size = ROUND_UP(size + write_header_sz, pagesize);
-
-		char *buf = aligned_alloc(pagesize, new_size);
-		if (buf == NULL)
-			return NULL;
-
-		buf += pagesize - write_header_sz;
-
-		return buf;
-	} else {
+	/* External callers must be able to free the returned pointer directly. */
+	if (!internal)
 		return malloc(size);
-	}
+
+	size_t alloc_size = fuse_receive_buf_size(size, pagesize);
+
+	if (!alloc_size)
+		return NULL;
+
+	char *buf = aligned_alloc(pagesize, alloc_size);
+
+	if (!buf)
+		return NULL;
+
+	return buf + fuse_receive_buf_offset(pagesize);
 }
 
 /*
