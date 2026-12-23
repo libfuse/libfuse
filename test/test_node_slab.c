@@ -421,7 +421,7 @@ static void test_reinit_node_size(void)
 
 	/* Verify full 184-byte regions (including trailing LRU bytes) did not overlap */
 	for (size_t i = 0; i < 64; i++) {
-		unsigned char *p = nodes[i];
+		const unsigned char *p = nodes[i];
 
 		for (size_t b = 0; b < 184; b++)
 			CHECK(name, p[b] == (unsigned char)(i + 1));

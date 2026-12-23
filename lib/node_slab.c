@@ -354,14 +354,11 @@ void fuse_node_slab_free(struct fuse_node_slab_pool *pool, void *node)
 
 void fuse_node_slab_destroy(struct fuse_node_slab_pool *pool)
 {
-	struct fuse_slab_list retry;
 	bool progress;
 
 	assert(slab_list_empty(&pool->partial_slabs));
 	assert(slab_list_empty(&pool->full_slabs));
 	assert(slab_list_empty(&pool->full_chunks));
-
-	slab_list_init(&retry);
 
 	/*
 	 * Retry unmapping chunks as long as progress is made: unmapping edge
@@ -369,8 +366,15 @@ void fuse_node_slab_destroy(struct fuse_node_slab_pool *pool)
 	 * VMAs that can then be unmapped even at vm.max_map_count.
 	 */
 	do {
+		size_t pending = 0;
+		const struct fuse_slab_list *curr;
+
+		for (curr = pool->avail_chunks.next;
+		     curr != &pool->avail_chunks; curr = curr->next)
+			pending++;
+
 		progress = false;
-		while (!slab_list_empty(&pool->avail_chunks)) {
+		while (pending-- > 0) {
 			struct node_slab_chunk *chunk =
 				list_to_chunk(pool->avail_chunks.next);
 
@@ -378,13 +382,8 @@ void fuse_node_slab_destroy(struct fuse_node_slab_pool *pool)
 			if (free_slab_chunk(pool, chunk, true) == 0)
 				progress = true;
 			else
-				slab_list_add_tail(&chunk->list, &retry);
-		}
-		while (!slab_list_empty(&retry)) {
-			struct fuse_slab_list *entry = retry.next;
-
-			slab_list_del(entry);
-			slab_list_add_tail(entry, &pool->avail_chunks);
+				slab_list_add_tail(&chunk->list,
+						   &pool->avail_chunks);
 		}
 	} while (progress && !slab_list_empty(&pool->avail_chunks));
 
