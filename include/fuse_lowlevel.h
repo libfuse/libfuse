@@ -52,6 +52,7 @@ typedef struct fuse_req *fuse_req_t;
 
 /* Forward declaration */
 struct statx;
+struct fuse_extent;
 
 /**
  * Session
@@ -103,6 +104,9 @@ struct fuse_entry_param {
 	    that come through the kernel, this should be set to a very
 	    large value. */
 	double entry_timeout;
+
+	/** Inode is DAX */
+	bool dax;
 };
 
 /**
@@ -1472,6 +1476,17 @@ int fuse_reply_readlink(fuse_req_t req, const char *link);
 int fuse_passthrough_open(fuse_req_t req, int fd);
 int fuse_passthrough_close(fuse_req_t req, int backing_id);
 
+struct fuse_passthrough_param {
+	uint64_t backing_id;
+	bool is_dev;	/* fd refers to a device */
+	bool is_64bit;  /* backing id is 64 bit and allocated by the server */
+};
+
+/* New passthrough API using server allocated 64 bit backing ID's */
+
+int fuse_passthrough_v2_open(struct fuse_session *se, int fd, uint64_t backing_id, int flags);
+int fuse_passthrough_v2_close(struct fuse_session *se, uint64_t backing_id);
+
 /**
  * Reply with open parameters
  *
@@ -1977,6 +1992,12 @@ int fuse_lowlevel_notify_retrieve(struct fuse_session *se, fuse_ino_t ino,
 int fuse_lowlevel_notify_prune(struct fuse_session *se,
 			       fuse_ino_t *nodeids, uint32_t count);
 
+#define FUSE_EXT_MAP_CREATE (1 << 0)
+#define FUSE_EXT_MAP_CYCLIC (1 << 1)
+int fuse_ext_map_populate(struct fuse_session *se, uint64_t backing_id,
+			  unsigned int num_ext, struct fuse_extent *ext,
+			  unsigned int flags);
+
 /* ----------------------------------------------------------- *
  * Utility functions					       *
  * ----------------------------------------------------------- */
@@ -2100,6 +2121,7 @@ void fuse_req_interrupt_func(fuse_req_t req, fuse_interrupt_func_t func,
  */
 int fuse_req_interrupted(fuse_req_t req);
 
+struct fuse_session *fuse_req_session(fuse_req_t req);
 
 /* ----------------------------------------------------------- *
  * Inquiry functions                                           *
