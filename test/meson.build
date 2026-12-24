@@ -57,6 +57,11 @@ td += executable('test_mount_flags',
                   '../lib/fuse_log.c'],
                  include_directories: include_dirs,
                  install: false)
+td += executable('test_node_slab',
+                 ['test_node_slab.c', '../lib/node_slab.c',
+                  '../lib/fuse_log.c'],
+                 include_directories: include_dirs,
+                 install: false)
 # fuser_conf.h needs <sys/vfs.h>, so this follows util/ rather than being built
 # everywhere.
 # FUSE_CONF is relative here so the test can chdir to a directory of its own
