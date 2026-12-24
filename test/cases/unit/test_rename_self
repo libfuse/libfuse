@@ -1,0 +1,2 @@
+# GROUP: unit quick
+# A RENAME of a name onto itself is answered (issue #1686); no FUSE mount needed.
