@@ -50,6 +50,7 @@ static unsigned int select_test = 0;
 static unsigned int skip_tests[8];
 static unsigned int num_skip_tests;
 static unsigned int unlinked_test = 0;
+static int writeback;
 static int realdir_fd = -1;
 
 #define MAX_ENTRIES 1024
@@ -1364,6 +1365,12 @@ static int do_test_open_acc(int flags, const char *flags_str, int mode, int err)
 
 	start_test("open_acc(%s) mode: 0%03o message: '%s'", flags_str, mode,
 		   strerror(err));
+	/* With writeback, passthrough_ll needs read access even for O_WRONLY. */
+	if (writeback && flags == O_WRONLY && mode == 0200) {
+		fprintf(stderr, "%s SKIP\n", testname);
+		return 0;
+	}
+
 	unlink(testfile);
 	res = create_testfile(testfile, data, datalen);
 	if (res == -1)
@@ -2371,7 +2378,9 @@ int main(int argc, char *argv[])
 
 	umask(0);
 	if (argc < 2) {
-		fprintf(stderr, "usage: %s testdir [:realdir] [test#] [-test#]... [-u]\n", argv[0]);
+		fprintf(stderr,
+			"usage: %s testdir [:realdir] [test#] [-test#]... [-u] [--writeback]\n",
+			argv[0]);
 		return 1;
 	}
 	basepath = argv[1];
@@ -2387,6 +2396,8 @@ int main(int argc, char *argv[])
 					basepath_r, strerror(errno));
 				return 1;
 			}
+		} else if (strcmp(arg, "--writeback") == 0) {
+			writeback = 1;
 		} else {
 			if (arg[0] == '-') {
 				arg++;
