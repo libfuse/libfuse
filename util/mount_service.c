@@ -1698,7 +1698,7 @@ static void adjust_nonroot_mount_flags(const struct mount_service *mo,
 	uint32_t ms_flags = ntohl(oc->ms_flags);
 
 	/* only care that the unsafe flags are set to the value of @on */
-	for (mf = mount_flags; mf->opt != NULL; mf++) {
+	for (mf = fuse_get_mount_flags(); mf->opt != NULL; mf++) {
 		if (mf->safe)
 			continue;
 		if (!!(ms_flags & mf->flag) == !!mf->on) {
@@ -1761,7 +1761,7 @@ static uint32_t allowed_mount_flags(void)
 	const struct mount_flags *mf;
 	uint32_t allowed_mask = 0;
 
-	for (mf = mount_flags; mf->opt != NULL; mf++)
+	for (mf = fuse_get_mount_flags(); mf->opt != NULL; mf++)
 		allowed_mask |= mf->flag;
 
 	return allowed_mask;
