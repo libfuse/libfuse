@@ -2,7 +2,8 @@
 # GROUP: mount
 #
 # fuservicemount3 installed setuid and run by an unprivileged user mounts only
-# on a directory that user can write, and never offers fuseblk.
+# on a directory that user can write, refuses a bind mount, and never offers
+# fuseblk.
 
 _fuse_no_mount_needed=1
 . "$TEST_LIB/common.sh"
@@ -45,6 +46,9 @@ umount "$TEST_MNT"
 service_mount "$service_subtype" "$root_dir" mount dir
 _assert_eq "$(service_result mount)" EPERM \
 	"mount on a directory owned by root"
+
+service_mount "$service_subtype" "$TEST_MNT" mount-bind "$TEST_MNT"
+_assert_eq "$(service_result mount)" EINVAL "bind mount as $user"
 
 # allow_other depends on user_allow_other in the system fuse.conf
 service_mount "$service_subtype" "$TEST_MNT" caps
