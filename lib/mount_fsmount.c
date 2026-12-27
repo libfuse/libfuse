@@ -117,9 +117,9 @@ static inline int fuse_move_mount(int from_dfd, const char *from_pathname,
 #define MOUNT_ATTR_NOSYMFOLLOW  0x00200000
 #endif
 
-/* Must be called after set_fsconfig_ms_flags */
-unsigned long ms_flags_to_mount_attrs(unsigned long ms_flags,
-				      unsigned int *mount_attrs)
+/* Must be called after fuse_set_fsconfig_ms_flags */
+unsigned long fuse_ms_flags_to_mount_attrs(unsigned long ms_flags,
+					   unsigned int *mount_attrs)
 {
 	int i;
 
@@ -139,7 +139,7 @@ unsigned long ms_flags_to_mount_attrs(unsigned long ms_flags,
 	return ms_flags;
 }
 
-void log_fsconfig_kmsg(int fd)
+void fuse_log_fsconfig_kmsg(int fd)
 {
 	char buf[4096];
 	int err, sz = 0;
@@ -174,8 +174,8 @@ void log_fsconfig_kmsg(int fd)
 	errno = err;
 }
 
-/* Must be called before ms_flags_to_mount_attrs */
-int set_fsconfig_ms_flags(int fsfd, unsigned long *ms_flags)
+/* Must be called before fuse_ms_flags_to_mount_attrs */
+int fuse_set_fsconfig_ms_flags(int fsfd, unsigned long *ms_flags)
 {
 	unsigned long flags = *ms_flags;
 	int ret;
@@ -195,7 +195,7 @@ int set_fsconfig_ms_flags(int fsfd, unsigned long *ms_flags)
 			fuse_log(FUSE_LOG_ERR,
 				 "fuse: set fsconfig %s option failed: %s\n",
 				 mount_flags[i].opt, strerror(save_errno));
-			log_fsconfig_kmsg(fsfd);
+			fuse_log_fsconfig_kmsg(fsfd);
 
 			return -save_errno;
 		}
@@ -203,7 +203,7 @@ int set_fsconfig_ms_flags(int fsfd, unsigned long *ms_flags)
 		/*
 		 * Only consume the bit if no fsmount mount-attr leg is
 		 * also pending for this option. Otherwise leave it for
-		 * ms_flags_to_mount_attrs() to apply via fsmount().
+		 * fuse_ms_flags_to_mount_attrs() to apply via fsmount().
 		 */
 		if (!mount_flags[i].mount_attr)
 			flags &= ~mount_flags[i].flag;
@@ -213,7 +213,7 @@ int set_fsconfig_ms_flags(int fsfd, unsigned long *ms_flags)
 	return 0;
 }
 
-int apply_fsconfig_opt_fd(int fsfd, const char *value)
+int fuse_apply_fsconfig_opt_fd(int fsfd, const char *value)
 {
 	int res;
 
@@ -224,13 +224,13 @@ int apply_fsconfig_opt_fd(int fsfd, const char *value)
 
 		fuse_log(FUSE_LOG_ERR, "fuse: fsconfig SET_STRING fd=%s failed:",
 			 value);
-		log_fsconfig_kmsg(fsfd);
+		fuse_log_fsconfig_kmsg(fsfd);
 		return -save_errno;
 	}
 	return 0;
 }
 
-int apply_fsconfig_opt_string(int fsfd, const char *key, const char *value)
+int fuse_apply_fsconfig_opt_string(int fsfd, const char *key, const char *value)
 {
 	int res, save_errno;
 
@@ -239,7 +239,7 @@ int apply_fsconfig_opt_string(int fsfd, const char *key, const char *value)
 	if (res == -1) {
 		fuse_log(FUSE_LOG_ERR, "fuse: fsconfig SET_STRING %s=%s failed: ",
 			 key, value);
-		log_fsconfig_kmsg(fsfd);
+		fuse_log_fsconfig_kmsg(fsfd);
 		return -save_errno;
 	}
 	return 0;
@@ -286,7 +286,7 @@ int fuse_fsconfig_subtype(int fsfd, const char *subtype)
 
 		fuse_log(FUSE_LOG_ERR, "fuse: fsconfig subtype=%s failed: ",
 			 subtype);
-		log_fsconfig_kmsg(fsfd);
+		fuse_log_fsconfig_kmsg(fsfd);
 		return -save_errno;
 	}
 	return 0;
@@ -311,7 +311,7 @@ static int apply_opt_flag(int fsfd, const char *opt)
 		int save_errno = errno;
 
 		fuse_log(FUSE_LOG_ERR, "fuse: fsconfig SET_FLAG %s failed:", opt);
-		log_fsconfig_kmsg(fsfd);
+		fuse_log_fsconfig_kmsg(fsfd);
 		return -save_errno;
 	}
 	return 0;
@@ -359,9 +359,9 @@ static int apply_opt_key_value(int fsfd, char *opt)
 	}
 
 	if (strcmp(key, "fd") == 0)
-		return apply_fsconfig_opt_fd(fsfd, value);
+		return fuse_apply_fsconfig_opt_fd(fsfd, value);
 
-	return apply_fsconfig_opt_string(fsfd, key, value);
+	return fuse_apply_fsconfig_opt_string(fsfd, key, value);
 }
 
 /*
@@ -424,7 +424,7 @@ static char *next_mount_opt(char **cursor)
 	return opt_start;
 }
 
-int apply_fsconfig_mount_opts(int fsfd, const char *opts)
+int fuse_apply_fsconfig_mount_opts(int fsfd, const char *opts)
 {
 	char *opts_copy;
 	char *pos;
@@ -563,21 +563,21 @@ int fuse_kern_fsmount(const char *mnt, int dest_mnt_fd, unsigned long flags,
 	res = fuse_fsconfig(fsfd, FSCONFIG_SET_STRING, "source", source, 0);
 	if (res == -1) {
 		err = -errno;
-		log_fsconfig_kmsg(fsfd);
+		fuse_log_fsconfig_kmsg(fsfd);
 		fuse_log(FUSE_LOG_ERR, "fuse: fsconfig source failed: %s\n",
 			 strerror(errno));
 		goto out_free;
 	}
 
 	/* Apply VFS superblock (fsconfig) flags (ro, sync, dirsync) */
-	err = set_fsconfig_ms_flags(fsfd, &flags);
+	err = fuse_set_fsconfig_ms_flags(fsfd, &flags);
 	if (err != 0)
 		goto out_free;
 
 	/* Apply kernel options */
-	err = apply_fsconfig_mount_opts(fsfd, kernel_opts);
+	err = fuse_apply_fsconfig_mount_opts(fsfd, kernel_opts);
 	if (err < 0) {
-		log_fsconfig_kmsg(fsfd);
+		fuse_log_fsconfig_kmsg(fsfd);
 		fuse_log(FUSE_LOG_ERR,
 			 "fuse: failed to apply kernel options '%s'\n",
 			 kernel_opts);
@@ -588,14 +588,14 @@ int fuse_kern_fsmount(const char *mnt, int dest_mnt_fd, unsigned long flags,
 	res = fuse_fsconfig(fsfd, FSCONFIG_CMD_CREATE, NULL, NULL, 0);
 	if (res == -1) {
 		err = -errno;
-		log_fsconfig_kmsg(fsfd);
+		fuse_log_fsconfig_kmsg(fsfd);
 		fuse_log(FUSE_LOG_ERR, "fuse: fsconfig CREATE failed: %s\n",
 			 strerror(errno));
 		goto out_free;
 	}
 
 	/* Convert MS_* flags to MOUNT_ATTR_* for fsmount() */
-	flags = ms_flags_to_mount_attrs(flags, &mount_attrs);
+	flags = fuse_ms_flags_to_mount_attrs(flags, &mount_attrs);
 	if (flags != 0) {
 		/* unsupported flags found, either fsconfig or mount attr flags  */
 		err = -ENOTSUP;
@@ -606,7 +606,7 @@ int fuse_kern_fsmount(const char *mnt, int dest_mnt_fd, unsigned long flags,
 	mountfd = fuse_fsmount(fsfd, FSMOUNT_CLOEXEC, mount_attrs);
 	if (mountfd == -1) {
 		err = -errno;
-		log_fsconfig_kmsg(fsfd);
+		fuse_log_fsconfig_kmsg(fsfd);
 		fuse_log(FUSE_LOG_ERR, "fuse: fsmount failed: %s\n",
 			 strerror(errno));
 		goto out_free;

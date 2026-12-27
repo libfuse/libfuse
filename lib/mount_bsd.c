@@ -109,7 +109,7 @@ void fuse_mount_version(void)
 	system(FUSERMOUNT_PROG " --version");
 }
 
-unsigned int get_max_read(const struct mount_opts *o)
+unsigned int fuse_get_max_read(const struct mount_opts *o)
 {
 	return o->max_read;
 }
@@ -237,7 +237,7 @@ err_out:
 	return -1;
 }
 
-struct mount_opts *parse_mount_opts(struct fuse_args *args)
+struct mount_opts *fuse_parse_mount_opts(struct fuse_args *args)
 {
 	struct mount_opts *mo;
 
@@ -254,11 +254,11 @@ struct mount_opts *parse_mount_opts(struct fuse_args *args)
 	return mo;
 
 err_out:
-	destroy_mount_opts(mo);
+	fuse_destroy_mount_opts(mo);
 	return NULL;
 }
 
-void destroy_mount_opts(struct mount_opts *mo)
+void fuse_destroy_mount_opts(struct mount_opts *mo)
 {
 	free(mo->kernel_opts);
 	free(mo);

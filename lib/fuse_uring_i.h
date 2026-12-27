@@ -35,8 +35,8 @@ struct fuse_in_header;
 int fuse_uring_start(struct fuse_session *se);
 void fuse_uring_wake_ring_threads(struct fuse_session *se);
 int fuse_uring_stop(struct fuse_session *se);
-int send_reply_uring(fuse_req_t req, int error, const void *arg,
-		     size_t argsize);
+int fuse_send_reply_uring(fuse_req_t req, int error, const void *arg,
+			  size_t argsize);
 
 int fuse_reply_data_uring(fuse_req_t req, struct fuse_bufvec *bufv,
 			  enum fuse_buf_copy_flags flags);
@@ -59,10 +59,10 @@ static inline int fuse_uring_stop(struct fuse_session *se FUSE_VAR_UNUSED)
 	return -ENOTSUP;
 }
 
-static inline int send_reply_uring(fuse_req_t req FUSE_VAR_UNUSED,
-				   int error FUSE_VAR_UNUSED,
-				   const void *arg FUSE_VAR_UNUSED,
-				   size_t argsize FUSE_VAR_UNUSED)
+static inline int fuse_send_reply_uring(fuse_req_t req FUSE_VAR_UNUSED,
+					int error FUSE_VAR_UNUSED,
+					const void *arg FUSE_VAR_UNUSED,
+					size_t argsize FUSE_VAR_UNUSED)
 {
 	return -ENOTSUP;
 }

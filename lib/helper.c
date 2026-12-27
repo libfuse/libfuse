@@ -624,12 +624,12 @@ int fuse_open_channel(const char *mountpoint, const char* options)
 	int argc = sizeof(argv) / sizeof(argv[0]);
 	struct fuse_args args = FUSE_ARGS_INIT(argc, (char**) argv);
 
-	opts = parse_mount_opts(&args);
+	opts = fuse_parse_mount_opts(&args);
 	if (opts == NULL)
 		return -1;
 
 	fd = fuse_kern_mount(mountpoint, opts);
-	destroy_mount_opts(opts);
+	fuse_destroy_mount_opts(opts);
 
 	return fd;
 }

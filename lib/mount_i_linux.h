@@ -92,12 +92,12 @@ int fuse_kern_fsmount_mo(const char *mnt, const struct mount_opts *mo,
  * @mountfd fd returned by fsmount(), still open
  */
 void fuse_kern_umount_mountfd(int mountfd);
-int mount_fusermount_obtain_fd(const char *mountpoint,
-			       struct mount_opts *mo,
-			       const char *opts, int *sock_fd_out,
-			       pid_t *pid_out);
+int fuse_mount_fusermount_obtain_fd(const char *mountpoint,
+				    struct mount_opts *mo,
+				    const char *opts, int *sock_fd_out,
+				    pid_t *pid_out);
 
-int setup_auto_unmount(const char *mountpoint, int quiet);
+int fuse_setup_auto_unmount(const char *mountpoint, int quiet);
 
 int fuse_fusermount_proceed_mnt(int sock_fd);
 
@@ -110,8 +110,8 @@ int fuse_fusermount_proceed_mnt(int sock_fd);
  * @mount_attrs MOUNT_ATTR flags, built from MS_ flags
  * @return remaining MS_* flags
  */
-unsigned long ms_flags_to_mount_attrs(unsigned long ms_flags,
-				      unsigned int *mount_attrs);
+unsigned long fuse_ms_flags_to_mount_attrs(unsigned long ms_flags,
+					   unsigned int *mount_attrs);
 
 /**
  * Read and print kernel error messages from fsopen fd.
@@ -120,7 +120,7 @@ unsigned long ms_flags_to_mount_attrs(unsigned long ms_flags,
  *
  * @fd fsopen fd
  */
-void log_fsconfig_kmsg(int fd);
+void fuse_log_fsconfig_kmsg(int fd);
 
 /**
  * Apply VFS superblock (fsconfig) flags to the filesystem context.
@@ -129,13 +129,13 @@ void log_fsconfig_kmsg(int fd);
  * are handled separately via fsmount().
  *
  * Entries that have *both* legs (ro/rw) leave the MS_ bit in *ms_flags
- * so that ms_flags_to_mount_attrs() can also pick them up.
+ * so that fuse_ms_flags_to_mount_attrs() can also pick them up.
  *
  * @fsfd fsopen fd
  * @ms_flags flags to set, outvalue are the remaining flags
  * @return 0 on success, negative error code on failure
  */
-int set_fsconfig_ms_flags(int fsfd, unsigned long *ms_flags);
+int fuse_set_fsconfig_ms_flags(int fsfd, unsigned long *ms_flags);
 
 /**
  * fsopen() the base fuse filesystem type
@@ -190,7 +190,7 @@ int fuse_fsconfig_subtype(int fsfd, const char *subtype);
  * @value fd number of /dev/fuse, as a string
  * Returns 0 on success, negative error code on failure.
  */
-int apply_fsconfig_opt_fd(int fsfd, const char *value);
+int fuse_apply_fsconfig_opt_fd(int fsfd, const char *value);
 
 /**
  * Apply a key=value string option via fsconfig
@@ -203,7 +203,7 @@ int apply_fsconfig_opt_fd(int fsfd, const char *value);
  * @value value of mount option
  * Returns 0 on success, negative error code on failure.
  */
-int apply_fsconfig_opt_string(int fsfd, const char *key, const char *value);
+int fuse_apply_fsconfig_opt_string(int fsfd, const char *key, const char *value);
 
 /**
  * Parse kernel options string and apply via fsconfig
@@ -213,6 +213,6 @@ int apply_fsconfig_opt_string(int fsfd, const char *key, const char *value);
  * @opt filesystem mount option string
  * Returns 0 on success, negative error code on failure.
  */
-int apply_fsconfig_mount_opts(int fsfd, const char *opts);
+int fuse_apply_fsconfig_mount_opts(int fsfd, const char *opts);
 
 #endif /* FUSE_MOUNT_I_LINUX_H_ */
