@@ -15,6 +15,7 @@
  *   test_service mount dir|file
  *   test_service mount-elsewhere <mountpoint>
  *   test_service mount-bind <mountpoint>
+ *   test_service mount-long-options <mountpoint>
  *   test_service caps
  *   test_service exit-early
  */
@@ -199,14 +200,15 @@ static int request_fuservicemount_str(uint32_t magic, const char *value)
 }
 
 /*
- * Ask the helper to mount / on @mountpoint with flags that libfuse never sends,
- * so the commands are written to the socket directly. Without an fsopen command
- * the helper uses mount().
+ * Ask the helper to mount / on @mountpoint with flags or options that libfuse
+ * never sends, so the commands are written to the socket directly. Without an
+ * fsopen command the helper uses mount().
  *
+ * @param mntopts  mount options, or NULL
  * @return 0 when the result was printed, -1 otherwise
  */
 static int request_fuservicemount_mount(const char *mountpoint,
-					uint32_t ms_flags)
+					uint32_t ms_flags, const char *mntopts)
 {
 	const size_t mntpt_size =
 		sizeof_fuse_service_mountpoint_command(strlen(mountpoint));
@@ -225,6 +227,13 @@ static int request_fuservicemount_mount(const char *mountpoint,
 	error = request_fuservicemount_str(FUSE_SERVICE_SOURCE_CMD, "/");
 	if (error)
 		goto out;
+
+	if (mntopts) {
+		error = request_fuservicemount_str(FUSE_SERVICE_MNTOPTS_CMD,
+						   mntopts);
+		if (error)
+			goto out;
+	}
 
 	mntpt->p.magic = htonl(FUSE_SERVICE_MNTPT_CMD);
 	mntpt->expected_fmt = htons(S_IFDIR);
@@ -251,7 +260,36 @@ out:
  */
 static int try_bind_mount(const char *mountpoint)
 {
-	return request_fuservicemount_mount(mountpoint, MS_BIND);
+	return request_fuservicemount_mount(mountpoint, MS_BIND, NULL);
+}
+
+/*
+ * Mount with options that exceed a page once the helper has appended its own.
+ * The kernel reads one page: it still sees the helper's fd and rootmode, but
+ * not its user_id and group_id. With fd cut off as well, the kernel itself
+ * would refuse the mount and hide a missing check in the helper.
+ *
+ * @return 0 when the result was printed, -1 otherwise
+ */
+static int try_long_options_mount(const char *mountpoint)
+{
+	static const char owner[] = "user_id=0,group_id=0";
+	static const char helper_part[] = ",fd=6,rootmode=40000";
+	const size_t optlen = sysconf(_SC_PAGESIZE) - sizeof(helper_part);
+	char *mntopts;
+	int ret;
+
+	mntopts = calloc(1, optlen + 1);
+	if (!mntopts)
+		return -1;
+
+	/* The kernel skips empty options */
+	memset(mntopts, ',', optlen);
+	memcpy(mntopts, owner, strlen(owner));
+
+	ret = request_fuservicemount_mount(mountpoint, 0, mntopts);
+	free(mntopts);
+	return ret;
 }
 
 /* @return S_IFDIR or S_IFREG, 0 for an unknown name */
@@ -278,6 +316,8 @@ int main(int argc, char *argv[])
 			argv[0]);
 		fprintf(stderr, "       %s mount dir|file\n", argv[0]);
 		fprintf(stderr, "       %s mount-elsewhere|mount-bind <mountpoint>\n",
+			argv[0]);
+		fprintf(stderr, "       %s mount-long-options <mountpoint>\n",
 			argv[0]);
 		fprintf(stderr, "       %s caps|exit-early\n", argv[0]);
 		return 1;
@@ -315,6 +355,9 @@ int main(int argc, char *argv[])
 			goto out;
 	} else if (!strcmp(mode, "mount-bind") && arg) {
 		if (try_bind_mount(arg))
+			goto out;
+	} else if (!strcmp(mode, "mount-long-options") && arg) {
+		if (try_long_options_mount(arg))
 			goto out;
 	} else if (!strcmp(mode, "open-after-mount") && arg) {
 		if (mount_printed(service, argv[0], S_IFDIR, NULL, &se) || !se)
