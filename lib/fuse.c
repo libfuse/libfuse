@@ -1402,10 +1402,13 @@ static void forget_node(struct fuse *f, fuse_ino_t nodeid, uint64_t nlookup)
 
 static void unlink_node(struct fuse *f, struct node *node)
 {
-	if (f->conf.remember) {
-		assert(node->nlookup > 1);
+	/*
+	 * nlookup == 1: the kernel already forgot this node after the
+	 * file vanished underneath the mount, only the remember
+	 * reference is left and fuse_clean_cache() drops it.
+	 */
+	if (f->conf.remember && node->nlookup > 1)
 		node->nlookup--;
-	}
 	unhash_name(f, node);
 }
 
@@ -2689,9 +2692,18 @@ static void fuse_lib_lookup(fuse_req_t req, fuse_ino_t parent,
 				}
 				dot->refctr++;
 			} else {
+				const struct node *node =
+					get_node(f, parent)->parent;
+
 				if (f->conf.debug)
 					fuse_log(FUSE_LOG_DEBUG, "LOOKUP-DOTDOT\n");
-				parent = get_node(f, parent)->parent->nodeid;
+				/* Removed since the kernel sent the request */
+				if (node == NULL) {
+					pthread_mutex_unlock(&f->lock);
+					reply_entry(req, &e, -ESTALE);
+					return;
+				}
+				parent = node->nodeid;
 			}
 			pthread_mutex_unlock(&f->lock);
 			name = NULL;
@@ -2872,11 +2884,15 @@ static void fuse_lib_setattr(fuse_req_t req, fuse_ino_t ino, struct stat *attr,
 		free_path(f, ino, path);
 	}
 	if (!err) {
-		if (f->conf.auto_cache) {
-			pthread_mutex_lock(&f->lock);
-			update_stat(get_node(f, ino), &buf);
-			pthread_mutex_unlock(&f->lock);
-		}
+		struct node *node;
+
+		pthread_mutex_lock(&f->lock);
+		node = get_node(f, ino);
+		if (node->is_hidden && buf.st_nlink > 0)
+			buf.st_nlink--;
+		if (f->conf.auto_cache)
+			update_stat(node, &buf);
+		pthread_mutex_unlock(&f->lock);
 		set_stat(f, ino, &buf);
 		fuse_reply_attr(req, &buf, f->conf.attr_timeout);
 	} else

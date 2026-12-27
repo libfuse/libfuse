@@ -1,0 +1,2 @@
+# GROUP: unit quick
+# Check receive buffer capacity and WRITE alignment for different page sizes.

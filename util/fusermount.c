@@ -29,6 +29,7 @@
 
 #include "fuse_mount_compat.h"
 
+#include <sys/auxv.h>
 #include <sys/fsuid.h>
 #include <sys/socket.h>
 #include <sys/utsname.h>
@@ -208,6 +209,22 @@ static void restore_privs(void)
 		setfsuid(oldfsuid);
 		setfsgid(oldfsgid);
 	}
+}
+
+static int is_fuse_type(const char *type)
+{
+	return strcmp(type, "fuse") == 0 ||
+	       strcmp(type, "fuseblk") == 0 ||
+	       strncmp(type, "fuse.", 5) == 0 ||
+	       strncmp(type, "fuseblk.", 8) == 0;
+}
+
+/* With no type given, any FUSE mount matches. */
+static int mount_type_matches(const char *mnt_type, const char *type)
+{
+	if (type)
+		return strcmp(mnt_type, type) == 0;
+	return is_fuse_type(mnt_type);
 }
 
 #ifndef IGNORE_MTAB
@@ -404,7 +421,7 @@ static int check_is_mount_child(void *p)
 		}
 		if (entp->mnt_dir[0] == '/' &&
 		    strcmp(entp->mnt_dir + 1, last) == 0 &&
-		    (!type || strcmp(entp->mnt_type, type) == 0)) {
+		    mount_type_matches(entp->mnt_type, type)) {
 			found = 1;
 			break;
 		}
@@ -514,6 +531,141 @@ static int chdir_to_parent(char *copy, const char **lastp)
 }
 
 #ifndef IGNORE_MTAB
+/*
+ * Whether a /proc/self/mountinfo line is a FUSE mount owned by the caller.
+ * Line: "<mount ID> <parent ID> <major:minor> <root> <mount point>
+ *        <mount options> [<optional fields>...] - <fstype> <source> <super options>"
+ */
+static int mountinfo_line_is_callers_fuse(const char *line, const char *owner)
+{
+	char *fstype = NULL, *super_opts = NULL;
+	char *saveptr;
+	const char *opt, *sep;
+	int found = 0;
+
+	/* The kernel writes a space inside a field as \040 */
+	sep = strstr(line, " - ");
+	if (sep == NULL ||
+	    sscanf(sep, " - %ms %*s %ms", &fstype, &super_opts) != 2)
+		goto out;
+	if (!is_fuse_type(fstype))
+		goto out;
+
+	/*
+	 * Compare each comma-separated option whole: strstr() would match
+	 * user_id=100 inside user_id=1000.
+	 */
+	for (opt = strtok_r(super_opts, ",", &saveptr); opt != NULL;
+	     opt = strtok_r(NULL, ",", &saveptr)) {
+		if (strcmp(opt, owner) == 0)
+			found = 1;
+	}
+out:
+	free(fstype);
+	free(super_opts);
+	return found;
+}
+
+/*
+ * may_unmount() finds the caller's FUSE mount in the mount table, but
+ * umount2() acts on whatever is mounted on top of the path.  If another
+ * mount is stacked over the caller's one, that mount would be unmounted
+ * instead.  So check that the topmost mount at "last" (relative to the
+ * current directory, the same way umount2() will look it up) is a FUSE mount
+ * owned by the caller.  Where the kernel does not tell which mount that is,
+ * leave it to umount2() as before.
+ *
+ * This narrows the window but cannot close it: umount2() only takes a path,
+ * so a mount stacked between this check and umount2() is still unmounted.
+ */
+static int check_topmost_mount(const char *last, const char *mnt, int quiet)
+{
+	char path[64];
+	char owner[32];
+	char *line = NULL;
+	size_t size = 0;
+	FILE *fp;
+	int mnt_id = -1;
+	int found = 0;
+	int fd;
+
+	/* O_PATH does not send a request to a possibly dead filesystem */
+	fd = open(last, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+	if (fd == -1) {
+		/*
+		 * Where the name cannot be looked up, umount2() would fail on it
+		 * too, so report it the way that failure was reported.  Do not
+		 * leave it to umount2(): this open also revalidates the root of
+		 * the topmost mount, which umount2() skips, and it can fail for
+		 * reasons that say nothing about the name, such as running out
+		 * of memory.
+		 */
+		if (!quiet)
+			fprintf(stderr, "%s: failed to unmount %s: %s\n",
+				progname, mnt, strerror(errno));
+		return -1;
+	}
+
+	/* Before Linux 5.14 only the helper's own ids may read fdinfo */
+	restore_privs();
+	snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", fd);
+	fp = fopen(path, "r");
+	if (fp == NULL) {
+		/* No /proc: nothing to check against */
+		found = errno == ENOENT;
+	} else {
+		while (getline(&line, &size, fp) != -1) {
+			if (sscanf(line, "mnt_id: %d", &mnt_id) == 1)
+				break;
+		}
+		/* No mnt_id before Linux 3.15: nothing to check against */
+		found = mnt_id == -1 && feof(fp);
+		fclose(fp);
+	}
+	/*
+	 * Any other failure must not skip the check: the caller can make the
+	 * helper run out of file descriptors or memory here.
+	 */
+	if (mnt_id == -1) {
+		if (!found && !quiet)
+			fprintf(stderr, "%s: failed to read %s\n", progname, path);
+		goto out;
+	}
+
+	fp = fopen("/proc/self/mountinfo", "r");
+	if (fp == NULL) {
+		if (!quiet)
+			fprintf(stderr, "%s: failed to open /proc/self/mountinfo: %s\n",
+				progname, strerror(errno));
+		goto out;
+	}
+
+	/* The kernel lists user_id= among the super options of every FUSE mount */
+	snprintf(owner, sizeof(owner), "user_id=%u", getuid());
+	while (getline(&line, &size, fp) != -1) {
+		if (strtol(line, NULL, 10) != mnt_id)
+			continue;
+
+		found = mountinfo_line_is_callers_fuse(line, owner);
+		break;
+	}
+
+	if (!found && !quiet && ferror(fp))
+		fprintf(stderr, "%s: failed to read /proc/self/mountinfo\n",
+			progname);
+	else if (!found && !quiet)
+		fprintf(stderr,
+			"%s: topmost mount at %s is not a FUSE mount owned by you\n",
+			progname, mnt);
+	fclose(fp);
+out:
+	drop_privs();
+	/* Closed only now, so that the mount ID could not be reused meanwhile */
+	close(fd);
+	free(line);
+	return found ? 0 : -1;
+}
+
 static int unmount_fuse_locked(const char *mnt, int quiet, int lazy)
 {
 	int res;
@@ -538,6 +690,14 @@ static int unmount_fuse_locked(const char *mnt, int quiet, int lazy)
 	if (res == -1) {
 		restore_privs();
 		goto out;
+	}
+
+	if (getuid() != 0) {
+		res = check_topmost_mount(last, mnt, quiet);
+		if (res == -1) {
+			restore_privs();
+			goto out;
+		}
 	}
 
 	res = umount2(last, umount_flags);
@@ -1794,7 +1954,7 @@ wait_for_auto_unmount:
 	}
 
 do_unmount:
-	if (geteuid() == 0)
+	if (geteuid() == 0 || getauxval(AT_SECURE))
 		res = unmount_fuse(mnt, quiet, lazy);
 	else {
 		res = umount2(mnt, (lazy ? UMOUNT_DETACH : 0) | UMOUNT_NOFOLLOW);

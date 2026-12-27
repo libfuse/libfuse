@@ -36,9 +36,9 @@ jobs:
           # runner that does.
           # - gcc-io-uring
           # - gcc-io-uring-root
+          - gcc-san-lto
+          - gcc-san-lto-root
           - gcc-valgrind
-          - gcc-9-valgrind
-          - gcc-10-valgrind
           - clang
           - clang-san
           - clang-san-root
@@ -62,17 +62,20 @@ jobs:
           #   cc: gcc
           #   root: true
           #   io_uring: true
+          - config: gcc-san-lto
+            cc: gcc
+            sanitize: true
+            meson_opts:
+              - -Db_lto=true
+          - config: gcc-san-lto-root
+            cc: gcc
+            sanitize: true
+            root: true
+            meson_opts:
+              - -Db_lto=true
           - config: gcc-valgrind
             cc: gcc
             valgrind: true
-          - config: gcc-9-valgrind
-            cc: gcc-9
-            valgrind: true
-          - config: gcc-10-valgrind
-            cc: gcc-10
-            valgrind: true
-            meson_opts:
-              - -Dc_args=-flto=auto
           - config: clang
             cc: clang
             cxx: clang++

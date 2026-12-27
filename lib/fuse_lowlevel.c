@@ -321,10 +321,13 @@ int fuse_send_reply_iov_nofree(fuse_req_t req, int error, struct iovec *iov,
 static int send_reply_iov(fuse_req_t req, int error, struct iovec *iov,
 			  int count)
 {
+	/* an io-uring reply frees the request before its commit */
+	const bool is_uring = req->flags.is_uring;
 	int res;
 
 	res = fuse_send_reply_iov_nofree(req, error, iov, count);
-	fuse_free_req(req);
+	if (!is_uring)
+		fuse_free_req(req);
 	return res;
 }
 
@@ -3656,6 +3659,13 @@ void fuse_session_process_buf_internal(struct fuse_session *se,
 		in = buf->mem;
 	}
 
+	/* without a full header there is no request ID to reply to */
+	if (unlikely(buf->size < sizeof(struct fuse_in_header))) {
+		fuse_log(FUSE_LOG_ERR, "fuse: short request: %zu bytes\n",
+			 buf->size);
+		goto clear_pipe;
+	}
+
 	trace_request_process(in->opcode, in->unique);
 
 	if (se->debug) {
@@ -3684,6 +3694,22 @@ void fuse_session_process_buf_internal(struct fuse_session *se,
 	fuse_session_in2req(req, in);
 	req->ch = ch ? fuse_chan_get(ch) : NULL;
 
+	/*
+	 * in->len is the sender's claim, buf->size is what the buffer holds.
+	 * Everything below reads the request through in->len, so a caller of
+	 * fuse_session_process_buf() that got the size wrong would take the
+	 * handlers past the allocation.
+	 */
+	if (unlikely(in->len < sizeof(struct fuse_in_header) ||
+		     buf->size < in->len)) {
+		fuse_log(FUSE_LOG_ERR,
+			"fuse: %s: %zu bytes for a %u-byte request\n",
+			opname((enum fuse_opcode) in->opcode), buf->size,
+			in->len);
+		err = EIO;
+		goto reply_err;
+	}
+
 	err = fuse_req_opcode_sanity_ok(se, in->opcode);
 	if (err)
 		goto reply_err;
@@ -3695,6 +3721,15 @@ void fuse_session_process_buf_internal(struct fuse_session *se,
 	err = ENOSYS;
 	if (in->opcode >= FUSE_MAXOP || !fuse_ll_ops[in->opcode].func)
 		goto reply_err;
+	if (in->opcode == FUSE_INIT || in->opcode == CUSE_INIT) {
+		size_t hdr  = sizeof(struct fuse_in_header);
+		size_t have = buf->size < in->len ? buf->size : in->len;
+		size_t need = offsetof(struct fuse_init_in, max_readahead); /* 8: major+minor */
+		if (have < hdr || have - hdr < need) {
+			err = EPROTO;
+			goto reply_err;
+		}
+	}
 	/* Do not process interrupt request */
 	if (se->conn.no_interrupt && in->opcode == FUSE_INTERRUPT) {
 		if (se->debug)
@@ -3876,11 +3911,7 @@ void fuse_buf_free(struct fuse_buf *buf)
 	if (buf->mem == NULL)
 		return;
 
-	size_t write_header_sz =
-		sizeof(struct fuse_in_header) + sizeof(struct fuse_write_in);
-
-	char *ptr = (char *)buf->mem - pagesize + write_header_sz;
-	free(ptr);
+	free((char *)buf->mem - fuse_receive_buf_offset(pagesize));
 	buf->mem = NULL;
 }
 
@@ -3889,26 +3920,21 @@ void fuse_buf_free(struct fuse_buf *buf)
  */
 static void *buf_alloc(size_t size, bool internal)
 {
-	/*
-	 * For libfuse internal caller add in alignment. That cannot be done
-	 * for an external caller, as it is not guaranteed that the external
-	 * caller frees the raw pointer.
-	 */
-	if (internal) {
-		size_t write_header_sz = sizeof(struct fuse_in_header) +
-					 sizeof(struct fuse_write_in);
-		size_t new_size = ROUND_UP(size + write_header_sz, pagesize);
-
-		char *buf = aligned_alloc(pagesize, new_size);
-		if (buf == NULL)
-			return NULL;
-
-		buf += pagesize - write_header_sz;
-
-		return buf;
-	} else {
+	/* External callers must be able to free the returned pointer directly. */
+	if (!internal)
 		return malloc(size);
-	}
+
+	size_t alloc_size = fuse_receive_buf_size(size, pagesize);
+
+	if (!alloc_size)
+		return NULL;
+
+	char *buf = aligned_alloc(pagesize, alloc_size);
+
+	if (!buf)
+		return NULL;
+
+	return buf + fuse_receive_buf_offset(pagesize);
 }
 
 /*
