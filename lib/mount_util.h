@@ -22,7 +22,7 @@ struct mount_flags {
 	int is_fsconfig; /* apply via fsconfig SET_FLAG (superblock-level) */
 	unsigned long mount_attr; /* MOUNT_ATTR_* for fsmount (0 = none) */
 };
-extern const struct mount_flags mount_flags[];
+const struct mount_flags *fuse_get_mount_flags(void);
 
 int fuse_mnt_add_mount(const char *progname, const char *fsname,
 		       const char *mnt, const char *type, const char *opts);

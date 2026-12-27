@@ -118,7 +118,7 @@
  * MOUNT_ATTR_RDONLY on the vfsmount via fsmount). Everything else is
  * exclusively one or the other.
  */
-const struct mount_flags mount_flags[] = {
+static const struct mount_flags mount_flags[] = {
 /* opt            flag             on  safe  fsconfig  mount_attr */
 {"rw",           MS_RDONLY,        0,  1,    1,        MOUNT_ATTR_RDONLY},
 {"ro",           MS_RDONLY,        1,  1,    1,        MOUNT_ATTR_RDONLY},
@@ -139,6 +139,12 @@ const struct mount_flags mount_flags[] = {
 {"dirsync",      MS_DIRSYNC,       1,  1,    1,        0},
 {NULL,           0,                0,  0,    0,        0}
 };
+
+/* Gives the table of mount options, the last entry has opt == NULL. */
+const struct mount_flags *fuse_get_mount_flags(void)
+{
+	return mount_flags;
+}
 
 #ifdef IGNORE_MTAB
 #define mtab_needs_update(mnt) 0

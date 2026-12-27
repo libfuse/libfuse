@@ -377,6 +377,7 @@ unsigned int get_max_read(const struct mount_opts *o)
 
 static void set_mount_flag(const char *s, int *flags)
 {
+	const struct mount_flags *mount_flags = fuse_get_mount_flags();
 	int i;
 
 	for (i = 0; mount_flags[i].opt != NULL; i++) {
@@ -1001,6 +1002,7 @@ static int fuse_mount_sys(const char *mnt, struct mount_opts *mo,
  */
 static int get_mtab_flag_opts(char **mtab_optsp, int flags)
 {
+	const struct mount_flags *mount_flags = fuse_get_mount_flags();
 	int i;
 
 	if (!(flags & MS_RDONLY) && fuse_opt_add_opt(mtab_optsp, "rw") == -1)

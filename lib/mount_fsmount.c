@@ -121,6 +121,7 @@ static inline int fuse_move_mount(int from_dfd, const char *from_pathname,
 unsigned long ms_flags_to_mount_attrs(unsigned long ms_flags,
 				      unsigned int *mount_attrs)
 {
+	const struct mount_flags *mount_flags = fuse_get_mount_flags();
 	int i;
 
 	*mount_attrs = 0;
@@ -177,6 +178,7 @@ void log_fsconfig_kmsg(int fd)
 /* Must be called before ms_flags_to_mount_attrs */
 int set_fsconfig_ms_flags(int fsfd, unsigned long *ms_flags)
 {
+	const struct mount_flags *mount_flags = fuse_get_mount_flags();
 	unsigned long flags = *ms_flags;
 	int ret;
 	int i;
@@ -370,6 +372,7 @@ static int apply_opt_key_value(int fsfd, char *opt)
  */
 static int is_mount_attr_opt(const char *opt)
 {
+	const struct mount_flags *mount_flags = fuse_get_mount_flags();
 	int i;
 
 	for (i = 0; mount_flags[i].opt != NULL; i++) {
