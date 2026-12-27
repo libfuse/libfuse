@@ -56,8 +56,7 @@ int fuse_kern_mount_get_base_mtab_opts(const struct mount_opts *mo,
 
 /**
  * Mount using the new Linux mount API (fsopen/fsconfig/fsmount/move_mount)
- * @mnt: mountpoint, used for the /etc/mtab record (and as the move_mount
- *       target when @mnt_fd is -1)
+ * @mnt: mountpoint, used as the move_mount target when @mnt_fd is -1
  * @dest_mnt_fd: pre-resolved mountpoint fd to mount
  *          or -1 to resolve @mnt by path. A pinned fd closes the suid
  *          fusermount sync-init TOCTOU; in-process direct-mount callers pass -1.
@@ -68,7 +67,7 @@ int fuse_kern_mount_get_base_mtab_opts(const struct mount_opts *mo,
  * @source_dev: device name for building source string
  * @kernel_opts: kernel mount options applied via fsconfig()
  * @mtab_opts:  options recorded in /etc/mtab (or /run/mount/utab) via
- *              fuse_mnt_update_mtab(). May overlap with @kernel_opts
+ *              /bin/mount -f. May overlap with @kernel_opts
  *              because /etc/mtab is expected to display kernel-visible
  *              options; the overlap is filtered before fsconfig where
  *              needed and is idempotent at the kernel.

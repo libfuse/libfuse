@@ -1076,6 +1076,80 @@ def cmd_fusermount_rejects(mountpoint, reason):
              '%s is a mountpoint after a refused mount' % mountpoint)
 
 
+def _sync_init_start(mountpoint):
+    """Run fusermount3 --sync-init up to its wait before the mount.
+
+    - mountpoint: the directory to mount on
+    - Returns the process and the socket to it
+    - Fails the test if fusermount3 exits before the wait
+    """
+    import socket
+
+    helper = os.environ['FUSE_UTIL_DIR'] + '/fusermount3'
+    sock, helper_sock = socket.socketpair()
+    helper_fd = helper_sock.fileno()
+
+    # Without a userspace option (x-fuse-test) libmount writes no utab line
+    cmd = [helper, '-o', 'rw,x-fuse-test', '--sync-init',
+           '--comm-fd', str(helper_fd), mountpoint]
+    proc = subprocess.Popen(cmd, pass_fds=(helper_fd,))
+    helper_sock.close()
+
+    # fusermount3 sends one byte when it has opened the mountpoint
+    ready = sock.recv(1)
+    _require(ready != b'', 'fusermount3 exited before the mount')
+    return proc, sock
+
+
+def _sync_init_finish(proc, sock):
+    """Let the waiting fusermount3 mount and exit.
+
+    - proc: the fusermount3 process
+    - sock: the socket to it, closed here
+    - Fails the test if the mount failed
+    """
+    # fusermount3 mounts once it receives a byte, the value does not matter
+    sock.sendall(b'x')
+    exit_status = proc.wait()
+    sock.close()
+    _require(exit_status == 0, 'fusermount3 failed to mount')
+
+
+def cmd_fusermount_sync_init_swap(workdir):
+    """Require that utab names the directory fusermount3 mounted on.
+
+    - Start fusermount3 --sync-init, it opens the mountpoint and waits
+    - Rename the parent directory, put a symlink in its place
+    - Let fusermount3 mount
+    - Check that utab has the renamed path, not the path behind the symlink
+    """
+    workdir = os.path.realpath(workdir)
+    os.makedirs(workdir + '/user/mnt')
+    os.makedirs(workdir + '/foreign/mnt')
+
+    proc, sock = _sync_init_start(workdir + '/user/mnt')
+    os.rename(workdir + '/user', workdir + '/moved')
+    os.symlink(workdir + '/foreign', workdir + '/user')
+    _sync_init_finish(proc, sock)
+
+    targets = utab_targets()
+
+    helper = os.environ['FUSE_UTIL_DIR'] + '/fusermount3'
+    subprocess.run([helper, '-u', workdir + '/moved/mnt'], check=True, timeout=30)
+
+    # utab has a space in a path as \040, the plain path would not be found
+    moved_mnt = workdir + '/moved/mnt'
+    moved_target = _utab_escape(moved_mnt)
+    _require(moved_target in targets,
+             '%s missing from %s' % (moved_target, UTAB_PATH))
+
+    # With a space in the plain path, a wrong utab line would go unnoticed
+    foreign_mnt = workdir + '/foreign/mnt'
+    foreign_target = _utab_escape(foreign_mnt)
+    _require(foreign_target not in targets,
+             '%s recorded in %s' % (foreign_target, UTAB_PATH))
+
+
 def _mount_ids(mnt_dir):
     """Mount IDs of every mount at *mnt_dir*, bottom first."""
     with open('/proc/self/mountinfo') as fh:
@@ -1328,6 +1402,8 @@ def build_parser():
         'mountpoint', 'reason')
     add('fuse_test_fusermount_overmount', cmd_fusermount_overmount,
         'uid', 'workdir')
+    add('fuse_test_fusermount_sync_init_swap', cmd_fusermount_sync_init_swap,
+        'workdir')
 
     add('fuse_test_printcap_caps', cmd_printcap_caps, 'src_root')
     add('fuse_test_reachable_without_caps', cmd_reachable_without_caps, 'path')
