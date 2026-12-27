@@ -629,7 +629,7 @@ int fuse_kern_fsmount(const char *mnt, int dest_mnt_fd, unsigned long flags,
 		goto out_close_mntfd;
 	}
 
-	res = fuse_mnt_add_mount_helper(mnt, source, type, mtab_opts);
+	res = fuse_mnt_update_mtab(mnt, source, type, mtab_opts);
 	if (res == -1) {
 		err = -EIO;
 		goto out_umount;
