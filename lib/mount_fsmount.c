@@ -23,6 +23,7 @@
 #include <string.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <limits.h>
 #include <sys/mount.h>
 #include <sys/syscall.h>
 
@@ -492,6 +493,33 @@ void fuse_kern_umount_mountfd(int mountfd)
 	}
 }
 
+/*
+ * Adds the mount of @mountfd to /etc/mtab or /run/mount/utab.
+ * Takes the path from the fd, as the user might have moved the mountpoint.
+ */
+static int update_mtab_by_fd(int mountfd, const char *source,
+			     const char *type, const char *mtab_opts)
+{
+	char fd_path[64];
+	char mnt[PATH_MAX];
+	ssize_t len;
+
+	if (geteuid() != 0)
+		return 0;
+
+	snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", mountfd);
+	len = readlink(fd_path, mnt, sizeof(mnt) - 1);
+	if (len == -1) {
+		/* Only mount(8) and umount(8) miss the options, keep the mount */
+		fuse_log(FUSE_LOG_ERR, "fuse: readlink(%s) failed, skipping mtab update: %s\n",
+			 fd_path, strerror(errno));
+		return 0;
+	}
+	mnt[len] = '\0';
+
+	return fuse_mnt_add_mount("fuse", source, mnt, type, mtab_opts);
+}
+
 int fuse_kern_fsmount(const char *mnt, int dest_mnt_fd, unsigned long flags,
 		      int blkdev, const char *fsname, const char *subtype,
 		      const char *source_dev, const char *kernel_opts,
@@ -632,7 +660,7 @@ int fuse_kern_fsmount(const char *mnt, int dest_mnt_fd, unsigned long flags,
 		goto out_close_mntfd;
 	}
 
-	res = fuse_mnt_update_mtab(mnt, source, type, mtab_opts);
+	res = update_mtab_by_fd(mountfd, source, type, mtab_opts);
 	if (res == -1) {
 		err = -EIO;
 		goto out_umount;
