@@ -68,7 +68,7 @@ int fuse_kern_mount_get_base_mtab_opts(const struct mount_opts *mo,
  * @source_dev: device name for building source string
  * @kernel_opts: kernel mount options applied via fsconfig()
  * @mtab_opts:  options recorded in /etc/mtab (or /run/mount/utab) via
- *              fuse_mnt_add_mount_helper(). May overlap with @kernel_opts
+ *              fuse_mnt_update_mtab(). May overlap with @kernel_opts
  *              because /etc/mtab is expected to display kernel-visible
  *              options; the overlap is filtered before fsconfig where
  *              needed and is idempotent at the kernel.

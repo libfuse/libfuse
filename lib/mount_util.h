@@ -35,8 +35,8 @@ int fuse_mnt_parse_fuse_fd(const char *mountpoint);
 
 /* Helper functions for mount operations */
 const char *fuse_mnt_get_devname(void);
-int fuse_mnt_add_mount_helper(const char *mnt, const char *source,
-			       const char *type, const char *mtab_opts);
+int fuse_mnt_update_mtab(const char *mnt, const char *source,
+			 const char *type, const char *mtab_opts);
 
 /*
  * Build the mount source string for FUSE filesystems

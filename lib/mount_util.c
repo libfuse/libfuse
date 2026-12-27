@@ -574,8 +574,12 @@ int fuse_mnt_parse_fuse_fd(const char *mountpoint)
 	return -1;
 }
 
-int fuse_mnt_add_mount_helper(const char *mnt, const char *source,
-			       const char *type, const char *mtab_opts)
+/*
+ * Adds a mount to /etc/mtab or /run/mount/utab, so that mount(8) and umount(8)
+ * know its options. Symlinks in the parent directories of @mnt are resolved.
+ */
+int fuse_mnt_update_mtab(const char *mnt, const char *source,
+			 const char *type, const char *mtab_opts)
 {
 #ifndef IGNORE_MTAB
 	if (geteuid() == 0) {

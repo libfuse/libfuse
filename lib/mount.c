@@ -863,7 +863,7 @@ out_close:
  * Wrapper for fuse_kern_fsmount that accepts struct mount_opts
  * @mnt: mountpoint
  * @mo: mount options
- * @mtab_opts: options recorded in /etc/mtab via fuse_mnt_add_mount_helper();
+ * @mtab_opts: options recorded in /etc/mtab via fuse_mnt_update_mtab();
  *             see fuse_kern_fsmount() for details
  * @mountfd_out: see fuse_kern_fsmount()
  *
@@ -886,7 +886,7 @@ int fuse_kern_fsmount_mo(const char *mnt, const struct mount_opts *mo,
  * Complete the mount operation with an already-opened fd
  * @mnt: mountpoint
  * @mo: mount options
- * @mtab_opts: mtab/utab record string written via fuse_mnt_add_mount_helper().
+ * @mtab_opts: mtab/utab record string written via fuse_mnt_update_mtab().
  *             Built by fuse_kern_mount_get_base_mtab_opts(); intentionally
  *             overlaps with mo->kernel_opts so /etc/mtab reflects the options
  *             the kernel saw.
@@ -960,7 +960,7 @@ int fuse_kern_do_mount(const char *mnt, struct mount_opts *mo,
 		goto out_close;
 	}
 
-	res = fuse_mnt_add_mount_helper(mnt, source, type, mtab_opts);
+	res = fuse_mnt_update_mtab(mnt, source, type, mtab_opts);
 	if (res == -1)
 		goto out_umount;
 
@@ -1052,7 +1052,7 @@ void fuse_destroy_mount_opts(struct mount_opts *mo)
 /*
  * Build the mtab/utab record string for this mount: flag-mirrors of MS_*
  * (rw/nosuid/nodev/...) + the kernel-bound -o options + the mtab-only
- * annotations. The result is what fuse_mnt_add_mount_helper() writes into
+ * annotations. The result is what fuse_mnt_update_mtab() writes into
  * /etc/mtab (or /run/mount/utab). The overlap with @mo->kernel_opts is
  * intentional so the mtab line reflects what the kernel saw.
  */
