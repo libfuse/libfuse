@@ -1438,6 +1438,12 @@ static int mount_service_regular_mount(struct mount_service *mo,
 		return mount_service_send_reply(mo, error);
 	}
 
+	/* The kernel would cut off user_id, and the server's own one would count */
+	if (ret >= sysconf(_SC_PAGESIZE)) {
+		fprintf(stderr, "%s: mount options too long\n", mo->msgtag);
+		return mount_service_send_reply(mo, EINVAL);
+	}
+
 	realmopts = calloc(1, ret + 1);
 	if (!realmopts) {
 		int error = errno;
