@@ -1749,6 +1749,18 @@ static int check_nonroot_access(struct mount_service *mo,
 	return ret ? -EPERM : 0;
 }
 
+/* Gives the mask of flags a fuse server may set, MS_BIND is not in it. */
+static uint32_t allowed_mount_flags(void)
+{
+	const struct mount_flags *mf;
+	uint32_t allowed_mask = 0;
+
+	for (mf = mount_flags; mf->opt != NULL; mf++)
+		allowed_mask |= mf->flag;
+
+	return allowed_mask;
+}
+
 static int mount_service_handle_mount_cmd(struct mount_service *mo,
 					  struct fuse_service_packet *p,
 					  size_t psz)
@@ -1756,11 +1768,24 @@ static int mount_service_handle_mount_cmd(struct mount_service *mo,
 	struct stat stbuf;
 	struct fuse_service_mount_command *oc =
 			container_of(p, struct fuse_service_mount_command, p);
+	uint32_t allowed_mask;
+	uint32_t ms_flags;
 	int ret;
 
 	if (psz != sizeof(struct fuse_service_mount_command)) {
 		fprintf(stderr, "%s: mount command wrong size %zu, expected %zu\n",
 			mo->msgtag, psz, sizeof(*oc));
+		return mount_service_send_reply(mo, EINVAL);
+	}
+
+	allowed_mask = allowed_mount_flags();
+	ms_flags = ntohl(oc->ms_flags);
+
+	/* With MS_BIND the server could mount and then open any host path */
+	if (ms_flags & ~allowed_mask) {
+		fprintf(stderr,
+			"%s: mount refused, the fuse server set forbidden mount flags 0x%x\n",
+			mo->msgtag, ms_flags & ~allowed_mask);
 		return mount_service_send_reply(mo, EINVAL);
 	}
 
