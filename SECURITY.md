@@ -5,6 +5,12 @@ privately. **Do not disclose it as a public issue.** This gives me time to work 
 to fix the issue before public exposure, reducing the chance that the exploit will be
 used before a patch is released.
 
+Only report vulnerabilities that are in a released version. For a bug that is
+only in master, open a public issue or a pull request.
+
+Keep the report short: affected release, trigger, code flow, impact, reproducer.
+Long AI-generated reports are closed without an answer.
+
 Please submit information on the vulnerability as a
 [private report](https://github.com/libfuse/libfuse/security/advisories/new).
 
