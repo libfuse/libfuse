@@ -310,7 +310,7 @@ int fuse_kern_do_mount(const char *mountpoint, struct mount_opts *mo,
 int fuse_send_reply_iov_nofree(fuse_req_t req, int error, struct iovec *iov,
 			       int count);
 void fuse_free_req(fuse_req_t req);
-void list_init_req(struct fuse_req *req);
+void fuse_list_init_req(struct fuse_req *req);
 
 void _cuse_lowlevel_init(fuse_req_t req, const fuse_ino_t nodeid,
 			 const void *req_header, const void *req_payload);

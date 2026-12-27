@@ -363,7 +363,7 @@ int fuse_req_get_payload(fuse_req_t req, char **payload, size_t *payload_sz,
 	return 0;
 }
 
-int send_reply_uring(fuse_req_t req, int error, const void *arg, size_t argsize)
+int fuse_send_reply_uring(fuse_req_t req, int error, const void *arg, size_t argsize)
 {
 	int res;
 	struct fuse_ring_ent *ring_ent =
@@ -1138,7 +1138,7 @@ static void fuse_uring_handle_cqe(struct fuse_ring_queue *queue,
 	req->ref_cnt++;
 	req->ch = NULL; /* not needed for uring */
 	req->interrupted = 0;
-	list_init_req(req);
+	fuse_list_init_req(req);
 
 	/* dropped by the commit of the reply */
 	fuse_uring_queue_get(queue);
@@ -1355,7 +1355,7 @@ static int fuse_uring_init_queue(struct fuse_ring_queue *queue)
 		pthread_mutex_init(&req->lock, NULL);
 		req->flags.is_uring = 1;
 		req->ref_cnt = 1; /* extra ref to avoid destruction */
-		list_init_req(req);
+		fuse_list_init_req(req);
 	}
 
 	if (!queue->use_bufpool)

@@ -370,7 +370,7 @@ void fuse_mount_version(void)
 			 FUSERMOUNT_PROG);
 }
 
-unsigned int get_max_read(const struct mount_opts *o)
+unsigned int fuse_get_max_read(const struct mount_opts *o)
 {
 	return o->max_read;
 }
@@ -531,7 +531,7 @@ void fuse_kern_unmount(const char *mountpoint, int fd)
  * @return socket fd, to be held open for as long as the mount shall live,
  *         -1 on failure
  */
-int setup_auto_unmount(const char *mountpoint, int quiet)
+int fuse_setup_auto_unmount(const char *mountpoint, int quiet)
 {
 	int fds[2];
 	pid_t pid;
@@ -688,9 +688,9 @@ static int fuse_mount_fusermount(const char *mountpoint, const struct mount_opts
  * Returns: fd of /dev/fuse opened by fusermount on success, -1 on failure
  * On success, *sock_fd_out contains the socket fd for signaling fusermount3
  */
-int mount_fusermount_obtain_fd(const char *mountpoint, struct mount_opts *mo,
-			       const char *opts, int *sock_fd_out,
-			       pid_t *pid_out)
+int fuse_mount_fusermount_obtain_fd(const char *mountpoint, struct mount_opts *mo,
+				    const char *opts, int *sock_fd_out,
+				    pid_t *pid_out)
 {
 	int fds[2];
 	pid_t pid;
@@ -1016,7 +1016,7 @@ static int get_mtab_flag_opts(char **mtab_optsp, int flags)
 	return 0;
 }
 
-struct mount_opts *parse_mount_opts(struct fuse_args *args)
+struct mount_opts *fuse_parse_mount_opts(struct fuse_args *args)
 {
 	struct mount_opts *mo;
 
@@ -1034,11 +1034,11 @@ struct mount_opts *parse_mount_opts(struct fuse_args *args)
 	return mo;
 
 err_out:
-	destroy_mount_opts(mo);
+	fuse_destroy_mount_opts(mo);
 	return NULL;
 }
 
-void destroy_mount_opts(struct mount_opts *mo)
+void fuse_destroy_mount_opts(struct mount_opts *mo)
 {
 	free(mo->fsname);
 	free(mo->subtype);
@@ -1079,7 +1079,7 @@ int fuse_kern_mount(const char *mountpoint, struct mount_opts *mo)
 
 	res = fuse_mount_sys(mountpoint, mo, mtab_opts);
 	if (res >= 0 && mo->auto_unmount) {
-		if (setup_auto_unmount(mountpoint, 0) < 0) {
+		if (fuse_setup_auto_unmount(mountpoint, 0) < 0) {
 			// Something went wrong, let's umount like in fuse_mount_sys.
 			umount2(mountpoint,
 				MNT_DETACH | UMOUNT_NOFOLLOW); /* lazy umount */

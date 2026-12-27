@@ -1024,8 +1024,8 @@ static int mount_service_handle_source_cmd(struct mount_service *mo,
 
 #ifdef HAVE_NEW_MOUNT_API
 	if (mo->fsopenfd >= 0) {
-		int ret = apply_fsconfig_opt_string(mo->fsopenfd, "source",
-						    oc->value);
+		int ret = fuse_apply_fsconfig_opt_string(mo->fsopenfd, "source",
+							 oc->value);
 		if (ret < 0) {
 			free(source);
 			return mount_service_send_reply(mo, -ret);
@@ -1093,7 +1093,7 @@ static int mount_service_handle_mntopts_cmd(struct mount_service *mo,
 
 #ifdef HAVE_NEW_MOUNT_API
 	if (mo->fsopenfd >= 0) {
-		int ret = apply_fsconfig_mount_opts(mo->fsopenfd, mntopts);
+		int ret = fuse_apply_fsconfig_mount_opts(mo->fsopenfd, mntopts);
 
 		if (ret < 0) {
 			free(mntopts);
@@ -1513,7 +1513,7 @@ static int mount_service_fsopen_mount(struct mount_service *mo,
 	int error;
 	int ret;
 
-	ret = set_fsconfig_ms_flags(mo->fsopenfd, &ms_flags);
+	ret = fuse_set_fsconfig_ms_flags(mo->fsopenfd, &ms_flags);
 	if (ret) {
 		error = errno;
 		goto fail_mount;
@@ -1524,7 +1524,7 @@ static int mount_service_fsopen_mount(struct mount_service *mo,
 	 * or string flags!  Return a magic code so the caller will fall back
 	 * to regular mount(2).
 	 */
-	ms_flags = ms_flags_to_mount_attrs(ms_flags, &attr_flags);
+	ms_flags = fuse_ms_flags_to_mount_attrs(ms_flags, &attr_flags);
 	if (ms_flags)
 		return FUSE_MOUNT_FALLBACK_NEEDED;
 
@@ -1539,28 +1539,28 @@ static int mount_service_fsopen_mount(struct mount_service *mo,
 	}
 
 	snprintf(tmp, sizeof(tmp), "%i", mo->fusedevfd);
-	ret = apply_fsconfig_opt_fd(mo->fsopenfd, tmp);
+	ret = fuse_apply_fsconfig_opt_fd(mo->fsopenfd, tmp);
 	if (ret < 0) {
 		error = -ret;
 		goto fail_fsconfig;
 	}
 
 	snprintf(tmp, sizeof(tmp), "%o", stbuf->st_mode & S_IFMT);
-	ret = apply_fsconfig_opt_string(mo->fsopenfd, "rootmode", tmp);
+	ret = fuse_apply_fsconfig_opt_string(mo->fsopenfd, "rootmode", tmp);
 	if (ret < 0) {
 		error = -ret;
 		goto fail_fsconfig;
 	}
 
 	snprintf(tmp, sizeof(tmp), "%u", getuid());
-	ret = apply_fsconfig_opt_string(mo->fsopenfd, "user_id", tmp);
+	ret = fuse_apply_fsconfig_opt_string(mo->fsopenfd, "user_id", tmp);
 	if (ret < 0) {
 		error = -ret;
 		goto fail_fsconfig;
 	}
 
 	snprintf(tmp, sizeof(tmp), "%u", getgid());
-	ret = apply_fsconfig_opt_string(mo->fsopenfd, "group_id", tmp);
+	ret = fuse_apply_fsconfig_opt_string(mo->fsopenfd, "group_id", tmp);
 	if (ret < 0) {
 		error = -ret;
 		goto fail_fsconfig;
@@ -1612,7 +1612,7 @@ static int mount_service_fsopen_mount(struct mount_service *mo,
 	return mount_service_send_reply(mo, 0);
 
 fail_fsconfig:
-	log_fsconfig_kmsg(mo->fsopenfd);
+	fuse_log_fsconfig_kmsg(mo->fsopenfd);
 fail_mount:
 	return mount_service_send_reply(mo, error);
 }
