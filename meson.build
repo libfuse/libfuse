@@ -211,6 +211,9 @@ private_cfg.set('HAVE_BACKTRACE',
     cc.has_function('backtrace', prefix: '#include <execinfo.h>'))
 private_cfg.set('HAVE_STATX',
         cc.has_function('statx',  prefix : '#define _GNU_SOURCE\n#include <sys/stat.h>'))
+private_cfg.set('HAVE_MADVISE',
+        cc.has_function('madvise', prefix: '#include <sys/mman.h>',
+                        args: args_default))
 
 # Struct member checks
 private_cfg.set('HAVE_STRUCT_STAT_ST_ATIM',
