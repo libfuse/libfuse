@@ -470,15 +470,19 @@ static struct node *alloc_node(struct fuse *f)
 	return (struct node *) node;
 }
 
-static void free_slab(struct fuse *f, struct node_slab *slab)
+static int free_slab(struct fuse *f, struct node_slab *slab)
 {
 	int res;
 
 	list_del(&slab->list);
 	res = munmap(slab, f->pagesize);
-	if (res == -1)
-		fuse_log(FUSE_LOG_WARNING, "fuse warning: munmap(%p) failed\n",
-			 slab);
+	if (res == -1) {
+		fuse_log(FUSE_LOG_WARNING,
+			 "fuse warning: munmap(%p) failed: %s\n",
+			 slab, strerror(errno));
+		return -1;
+	}
+	return 0;
 }
 
 static void free_node_mem(struct fuse *f, struct node *node)
@@ -490,11 +494,14 @@ static void free_node_mem(struct fuse *f, struct node *node)
 	if (slab->used) {
 		if (list_empty(&slab->freelist)) {
 			list_del(&slab->list);
-			list_add_tail(&slab->list, &f->partial_slabs);
+			list_add_head(&slab->list, &f->partial_slabs);
 		}
 		list_add_head(n, &slab->freelist);
 	} else {
-		free_slab(f, slab);
+		if (free_slab(f, slab) != 0) {
+			list_add_head(n, &slab->freelist);
+			list_add_tail(&slab->list, &f->partial_slabs);
+		}
 	}
 }
 #else
@@ -5317,6 +5324,14 @@ void fuse_destroy(struct fuse *f)
 			f->id_table.use--;
 		}
 	}
+#ifdef FUSE_NODE_SLAB
+	while (!list_empty(&f->partial_slabs)) {
+		struct node_slab *slab = list_to_slab(f->partial_slabs.next);
+
+		assert(slab->used == 0);
+		free_slab(f, slab);
+	}
+#endif
 	assert(list_empty(&f->partial_slabs));
 	assert(list_empty(&f->full_slabs));
 
