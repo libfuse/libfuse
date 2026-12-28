@@ -22,7 +22,7 @@ struct mount_flags {
 	int is_fsconfig; /* apply via fsconfig SET_FLAG (superblock-level) */
 	unsigned long mount_attr; /* MOUNT_ATTR_* for fsmount (0 = none) */
 };
-extern const struct mount_flags mount_flags[];
+const struct mount_flags *fuse_get_mount_flags(void);
 
 int fuse_mnt_add_mount(const char *progname, const char *fsname,
 		       const char *mnt, const char *type, const char *opts);
@@ -35,8 +35,8 @@ int fuse_mnt_parse_fuse_fd(const char *mountpoint);
 
 /* Helper functions for mount operations */
 const char *fuse_mnt_get_devname(void);
-int fuse_mnt_add_mount_helper(const char *mnt, const char *source,
-			       const char *type, const char *mtab_opts);
+int fuse_mnt_update_mtab(const char *mnt, const char *source,
+			 const char *type, const char *mtab_opts);
 
 /*
  * Build the mount source string for FUSE filesystems

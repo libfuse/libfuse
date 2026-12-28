@@ -53,6 +53,4 @@ int check_nonroot_dir_access(const char *progname, const char *origmnt,
 
 int check_nonroot_fstype(const char *progname, const struct statfs *fs_buf);
 
-extern const struct mount_flags mount_flags[];
-
 #endif /* FUSER_CONF_H_ */

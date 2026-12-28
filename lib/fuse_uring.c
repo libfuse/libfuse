@@ -363,7 +363,7 @@ int fuse_req_get_payload(fuse_req_t req, char **payload, size_t *payload_sz,
 	return 0;
 }
 
-int send_reply_uring(fuse_req_t req, int error, const void *arg, size_t argsize)
+int fuse_send_reply_uring(fuse_req_t req, int error, const void *arg, size_t argsize)
 {
 	int res;
 	struct fuse_ring_ent *ring_ent =
@@ -872,10 +872,9 @@ static int fuse_uring_register_ent(struct fuse_ring_queue *queue,
 		ent->iov[1].iov_len = 0;
 	} else {
 		/*
-		 * The slot, not req_payload_sz: REGISTER rejects an iov below
-		 * the payload size the kernel derived, which rounds max_write
-		 * up to a page. The entry still only ever carries
-		 * req_payload_sz of it.
+		 * The whole slot: REGISTER rejects an iov below the payload
+		 * size the kernel derived, which rounds max_write up to a
+		 * page.
 		 */
 		ent->iov[1].iov_base = ent->op_payload;
 		ent->iov[1].iov_len = queue->ring_pool->payload_chunk_sz;
@@ -991,7 +990,11 @@ static struct fuse_ring_pool *fuse_create_ring(struct fuse_session *se)
 
 	fuse_ring->nr_queues = nr_queues;
 	fuse_ring->queue_depth = se->uring.q_depth;
-	fuse_ring->max_req_payload_sz = payload_sz;
+	/*
+	 * Not max_write: a READ can ask for up to max_pages pages, more than
+	 * max_write when that is not a multiple of a page.
+	 */
+	fuse_ring->max_req_payload_sz = chunk_sz;
 	fuse_ring->payload_chunk_sz = chunk_sz;
 	fuse_ring->queue_mem_size = queue_sz;
 	fuse_ring->single_issuer = se->conn.io_uring_single_issuer;
@@ -1135,7 +1138,7 @@ static void fuse_uring_handle_cqe(struct fuse_ring_queue *queue,
 	req->ref_cnt++;
 	req->ch = NULL; /* not needed for uring */
 	req->interrupted = 0;
-	list_init_req(req);
+	fuse_list_init_req(req);
 
 	/* dropped by the commit of the reply */
 	fuse_uring_queue_get(queue);
@@ -1352,7 +1355,7 @@ static int fuse_uring_init_queue(struct fuse_ring_queue *queue)
 		pthread_mutex_init(&req->lock, NULL);
 		req->flags.is_uring = 1;
 		req->ref_cnt = 1; /* extra ref to avoid destruction */
-		list_init_req(req);
+		fuse_list_init_req(req);
 	}
 
 	if (!queue->use_bufpool)

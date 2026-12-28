@@ -38,6 +38,9 @@ td += executable('test_abi', 'test_abi.c',
 td += executable('test_buf_eintr', 'test_buf_eintr.c',
                  dependencies: [ libfuse_dep, thread_dep ],
                  install: false)
+td += executable('test_receive_buf', 'test_receive_buf.c',
+                 include_directories: include_dirs,
+                 install: false)
 td += executable('test_secctx_splice', 'test_secctx_splice.c',
                  dependencies: [ libfuse_dep, thread_dep ],
                  install: false)

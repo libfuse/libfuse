@@ -10,6 +10,7 @@
 #define LIB_FUSE_I_H_
 
 #include "fuse.h"
+#include "fuse_kernel.h"
 #include "fuse_lowlevel.h"
 #include "util.h"
 
@@ -309,7 +310,7 @@ int fuse_kern_do_mount(const char *mountpoint, struct mount_opts *mo,
 int fuse_send_reply_iov_nofree(fuse_req_t req, int error, struct iovec *iov,
 			       int count);
 void fuse_free_req(fuse_req_t req);
-void list_init_req(struct fuse_req *req);
+void fuse_list_init_req(struct fuse_req *req);
 
 void _cuse_lowlevel_init(fuse_req_t req, const fuse_ino_t nodeid,
 			 const void *req_header, const void *req_payload);
@@ -365,5 +366,22 @@ bool fuse_daemonize_set(void);
 /* room needed in buffer to accommodate header */
 #define FUSE_BUFFER_HEADER_SIZE 0x1000
 
+#define FUSE_WRITE_HEADER_SIZE \
+	(sizeof(struct fuse_in_header) + sizeof(struct fuse_write_in))
+
+/* Place the WRITE payload at the next page boundary. */
+static inline size_t fuse_receive_buf_offset(size_t pagesize)
+{
+	return pagesize - FUSE_WRITE_HEADER_SIZE;
+}
+
+static inline size_t fuse_receive_buf_size(size_t size, size_t pagesize)
+{
+	/* Account for rounding up and the extra page for WRITE alignment. */
+	if (size > SIZE_MAX - (pagesize - 1) - pagesize)
+		return 0;
+
+	return ROUND_UP(size, pagesize) + pagesize;
+}
 
 #endif /* LIB_FUSE_I_H_*/

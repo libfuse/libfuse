@@ -1024,8 +1024,8 @@ static int mount_service_handle_source_cmd(struct mount_service *mo,
 
 #ifdef HAVE_NEW_MOUNT_API
 	if (mo->fsopenfd >= 0) {
-		int ret = apply_fsconfig_opt_string(mo->fsopenfd, "source",
-						    oc->value);
+		int ret = fuse_apply_fsconfig_opt_string(mo->fsopenfd, "source",
+							 oc->value);
 		if (ret < 0) {
 			free(source);
 			return mount_service_send_reply(mo, -ret);
@@ -1093,7 +1093,7 @@ static int mount_service_handle_mntopts_cmd(struct mount_service *mo,
 
 #ifdef HAVE_NEW_MOUNT_API
 	if (mo->fsopenfd >= 0) {
-		int ret = apply_fsconfig_mount_opts(mo->fsopenfd, mntopts);
+		int ret = fuse_apply_fsconfig_mount_opts(mo->fsopenfd, mntopts);
 
 		if (ret < 0) {
 			free(mntopts);
@@ -1438,6 +1438,12 @@ static int mount_service_regular_mount(struct mount_service *mo,
 		return mount_service_send_reply(mo, error);
 	}
 
+	/* The kernel would cut off user_id, and the server's own one would count */
+	if (ret >= sysconf(_SC_PAGESIZE)) {
+		fprintf(stderr, "%s: mount options too long\n", mo->msgtag);
+		return mount_service_send_reply(mo, EINVAL);
+	}
+
 	realmopts = calloc(1, ret + 1);
 	if (!realmopts) {
 		int error = errno;
@@ -1507,7 +1513,7 @@ static int mount_service_fsopen_mount(struct mount_service *mo,
 	int error;
 	int ret;
 
-	ret = set_fsconfig_ms_flags(mo->fsopenfd, &ms_flags);
+	ret = fuse_set_fsconfig_ms_flags(mo->fsopenfd, &ms_flags);
 	if (ret) {
 		error = errno;
 		goto fail_mount;
@@ -1518,7 +1524,7 @@ static int mount_service_fsopen_mount(struct mount_service *mo,
 	 * or string flags!  Return a magic code so the caller will fall back
 	 * to regular mount(2).
 	 */
-	ms_flags = ms_flags_to_mount_attrs(ms_flags, &attr_flags);
+	ms_flags = fuse_ms_flags_to_mount_attrs(ms_flags, &attr_flags);
 	if (ms_flags)
 		return FUSE_MOUNT_FALLBACK_NEEDED;
 
@@ -1533,28 +1539,28 @@ static int mount_service_fsopen_mount(struct mount_service *mo,
 	}
 
 	snprintf(tmp, sizeof(tmp), "%i", mo->fusedevfd);
-	ret = apply_fsconfig_opt_fd(mo->fsopenfd, tmp);
+	ret = fuse_apply_fsconfig_opt_fd(mo->fsopenfd, tmp);
 	if (ret < 0) {
 		error = -ret;
 		goto fail_fsconfig;
 	}
 
 	snprintf(tmp, sizeof(tmp), "%o", stbuf->st_mode & S_IFMT);
-	ret = apply_fsconfig_opt_string(mo->fsopenfd, "rootmode", tmp);
+	ret = fuse_apply_fsconfig_opt_string(mo->fsopenfd, "rootmode", tmp);
 	if (ret < 0) {
 		error = -ret;
 		goto fail_fsconfig;
 	}
 
 	snprintf(tmp, sizeof(tmp), "%u", getuid());
-	ret = apply_fsconfig_opt_string(mo->fsopenfd, "user_id", tmp);
+	ret = fuse_apply_fsconfig_opt_string(mo->fsopenfd, "user_id", tmp);
 	if (ret < 0) {
 		error = -ret;
 		goto fail_fsconfig;
 	}
 
 	snprintf(tmp, sizeof(tmp), "%u", getgid());
-	ret = apply_fsconfig_opt_string(mo->fsopenfd, "group_id", tmp);
+	ret = fuse_apply_fsconfig_opt_string(mo->fsopenfd, "group_id", tmp);
 	if (ret < 0) {
 		error = -ret;
 		goto fail_fsconfig;
@@ -1606,7 +1612,7 @@ static int mount_service_fsopen_mount(struct mount_service *mo,
 	return mount_service_send_reply(mo, 0);
 
 fail_fsconfig:
-	log_fsconfig_kmsg(mo->fsopenfd);
+	fuse_log_fsconfig_kmsg(mo->fsopenfd);
 fail_mount:
 	return mount_service_send_reply(mo, error);
 }
@@ -1692,7 +1698,7 @@ static void adjust_nonroot_mount_flags(const struct mount_service *mo,
 	uint32_t ms_flags = ntohl(oc->ms_flags);
 
 	/* only care that the unsafe flags are set to the value of @on */
-	for (mf = mount_flags; mf->opt != NULL; mf++) {
+	for (mf = fuse_get_mount_flags(); mf->opt != NULL; mf++) {
 		if (mf->safe)
 			continue;
 		if (!!(ms_flags & mf->flag) == !!mf->on) {
@@ -1749,6 +1755,18 @@ static int check_nonroot_access(struct mount_service *mo,
 	return ret ? -EPERM : 0;
 }
 
+/* Gives the mask of flags a fuse server may set, MS_BIND is not in it. */
+static uint32_t allowed_mount_flags(void)
+{
+	const struct mount_flags *mf;
+	uint32_t allowed_mask = 0;
+
+	for (mf = fuse_get_mount_flags(); mf->opt != NULL; mf++)
+		allowed_mask |= mf->flag;
+
+	return allowed_mask;
+}
+
 static int mount_service_handle_mount_cmd(struct mount_service *mo,
 					  struct fuse_service_packet *p,
 					  size_t psz)
@@ -1756,11 +1774,24 @@ static int mount_service_handle_mount_cmd(struct mount_service *mo,
 	struct stat stbuf;
 	struct fuse_service_mount_command *oc =
 			container_of(p, struct fuse_service_mount_command, p);
+	uint32_t allowed_mask;
+	uint32_t ms_flags;
 	int ret;
 
 	if (psz != sizeof(struct fuse_service_mount_command)) {
 		fprintf(stderr, "%s: mount command wrong size %zu, expected %zu\n",
 			mo->msgtag, psz, sizeof(*oc));
+		return mount_service_send_reply(mo, EINVAL);
+	}
+
+	allowed_mask = allowed_mount_flags();
+	ms_flags = ntohl(oc->ms_flags);
+
+	/* With MS_BIND the server could mount and then open any host path */
+	if (ms_flags & ~allowed_mask) {
+		fprintf(stderr,
+			"%s: mount refused, the fuse server set forbidden mount flags 0x%x\n",
+			mo->msgtag, ms_flags & ~allowed_mask);
 		return mount_service_send_reply(mo, EINVAL);
 	}
 

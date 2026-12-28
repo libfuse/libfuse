@@ -5,7 +5,7 @@
  * Test for timeout thread feature in libfuse.
  * Tests that fuse_start_timeout_thread() correctly detects connection abort.
  *
- * This program can be distributed under the terms of the GNU LGPLv2.
+ * This program can be distributed under the terms of the GNU GPLv2.
  * See the file GPL2.txt
  */
 

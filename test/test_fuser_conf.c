@@ -12,7 +12,6 @@
  * space before \n inside a string, and here it is the test input.
  */
 
-#include "mount_util.h"	/* struct mount_flags, for fuser_conf.h */
 #include "fuser_conf.h"
 
 #include <errno.h>
