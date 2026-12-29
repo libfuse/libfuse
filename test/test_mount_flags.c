@@ -17,6 +17,7 @@
 
 static const struct mount_flags *lookup(const char *opt)
 {
+	const struct mount_flags *mount_flags = fuse_get_mount_flags();
 	size_t i;
 
 	for (i = 0; mount_flags[i].opt != NULL; i++)

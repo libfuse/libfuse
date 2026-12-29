@@ -698,6 +698,7 @@ static int begins_with(const char *s, const char *beg)
 
 static int find_mount_flag(const char *s, unsigned len, int *on, int *flag)
 {
+	const struct mount_flags *mount_flags = fuse_get_mount_flags();
 	int i;
 
 	for (i = 0; mount_flags[i].opt != NULL; i++) {
@@ -746,6 +747,7 @@ static int add_option(char **optsp, const char *opt, unsigned expand)
  */
 static int get_mtab_opts(int flags, const char *opts, char **mtab_optsp)
 {
+	const struct mount_flags *mount_flags = fuse_get_mount_flags();
 	int i;
 	int l;
 

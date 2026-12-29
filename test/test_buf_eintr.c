@@ -5,7 +5,7 @@
  * fuse_buf_copy() retries a read from a FUSE_BUF_FD_RETRY socket that a
  * signal interrupts, until fuse_session_exit() is called.
  *
- * This program can be distributed under the terms of the GNU LGPLv2.
+ * This program can be distributed under the terms of the GNU GPLv2.
  * See the file GPL2.txt
  */
 

@@ -213,7 +213,7 @@ static	size_t iov_length(const struct iovec *iov, size_t count)
 	return ret;
 }
 
-void list_init_req(struct fuse_req *req)
+void fuse_list_init_req(struct fuse_req *req)
 {
 	req->next = req;
 	req->prev = req;
@@ -312,7 +312,7 @@ static struct fuse_req *fuse_ll_alloc_req(struct fuse_session *se)
 	} else {
 		req->se = se;
 		req->ref_cnt = 1;
-		list_init_req(req);
+		fuse_list_init_req(req);
 		pthread_mutex_init(&req->lock, NULL);
 		fuse_session_get(se);
 	}
@@ -430,7 +430,7 @@ static int send_reply(fuse_req_t req, int error, const void *arg,
 		      size_t argsize)
 {
 	if (req->flags.is_uring)
-		return send_reply_uring(req, error, arg, argsize);
+		return fuse_send_reply_uring(req, error, arg, argsize);
 
 	struct iovec iov[2];
 	int count = 1;
@@ -516,7 +516,7 @@ int fuse_reply_err(fuse_req_t req, int err)
 void fuse_reply_none(fuse_req_t req)
 {
 	if (req->flags.is_uring) {
-		send_reply_uring(req, 0, NULL, 0);
+		fuse_send_reply_uring(req, 0, NULL, 0);
 		return;
 	}
 	fuse_free_req(req);
@@ -2462,7 +2462,7 @@ static struct fuse_req *check_interrupt(struct fuse_session *se,
 	curr = se->interrupts.next;
 	if (curr != &se->interrupts) {
 		list_del_req(curr);
-		list_init_req(curr);
+		fuse_list_init_req(curr);
 		return curr;
 	} else
 		return NULL;
@@ -3088,7 +3088,7 @@ _do_init(fuse_req_t req, const fuse_ino_t nodeid, const void *op_in,
 		return;
 	}
 
-	unsigned max_read_mo = get_max_read(se->mo);
+	unsigned int max_read_mo = fuse_get_max_read(se->mo);
 	if (se->conn.max_read != max_read_mo) {
 		fuse_log(FUSE_LOG_ERR, "fuse: error: init() and fuse_session_new() "
 			"requested different maximum read size (%u vs %u)\n",
@@ -4193,6 +4193,13 @@ void fuse_session_process_buf_internal(struct fuse_session *se,
 		buf_is_complete = true;
 	}
 
+	/* without a full header there is no request ID to reply to */
+	if (unlikely(buf->size < sizeof(struct fuse_in_header))) {
+		fuse_log(FUSE_LOG_ERR, "fuse: short request: %zu bytes\n",
+			 buf->size);
+		goto clear_pipe;
+	}
+
 	trace_request_process(in->opcode, in->unique);
 
 	if (se->debug) {
@@ -4459,7 +4466,7 @@ static void fuse_session_free(struct fuse_session *se)
 		close(se->auto_unmount_fd);
 	if (se->io != NULL)
 		free(se->io);
-	destroy_mount_opts(se->mo);
+	fuse_destroy_mount_opts(se->mo);
 
 	free(atomic_exchange(&se->mountpoint, NULL));
 	free(se);
@@ -4868,7 +4875,7 @@ fuse_session_new_versioned(struct fuse_args *args,
 		if(fuse_opt_add_arg(args, "-oallow_other") == -1)
 			goto out2;
 	}
-	mo = parse_mount_opts(args);
+	mo = fuse_parse_mount_opts(args);
 	if (mo == NULL)
 		goto out3;
 
@@ -4888,8 +4895,8 @@ fuse_session_new_versioned(struct fuse_args *args,
 	if (se->debug)
 		fuse_log(FUSE_LOG_DEBUG, "FUSE library version: %s\n", PACKAGE_VERSION);
 
-	list_init_req(&se->list);
-	list_init_req(&se->interrupts);
+	fuse_list_init_req(&se->list);
+	fuse_list_init_req(&se->interrupts);
 	list_init_nreq(&se->notify_list);
 	se->notify_ctr = 1;
 	pthread_mutex_init(&se->lock, NULL);
@@ -4931,7 +4938,7 @@ out4:
 	fuse_opt_free_args(args);
 out3:
 	if (mo != NULL)
-		destroy_mount_opts(mo);
+		fuse_destroy_mount_opts(mo);
 out2:
 	free(se);
 out1:
@@ -5255,8 +5262,8 @@ static int new_api_fusermount(struct fuse_session *se,
 	}
 
 	/* Call fusermount3 with --sync-init */
-	fd = mount_fusermount_obtain_fd(mountpoint, se->mo, mtab_opts, sock_fd,
-					fusermount_pid);
+	fd = fuse_mount_fusermount_obtain_fd(mountpoint, se->mo, mtab_opts, sock_fd,
+					     fusermount_pid);
 	if (fd < 0) {
 		fuse_log(FUSE_LOG_ERR,
 			 "fuse: fusermount3 sync-init failed\n");
@@ -5404,7 +5411,7 @@ err_with_sock:
 		 * Direct fsmount(), no fusermount3 in the picture - spawn the
 		 * helper that unmounts once its socket closes.
 		 */
-		se->auto_unmount_fd = setup_auto_unmount(mountpoint, 0);
+		se->auto_unmount_fd = fuse_setup_auto_unmount(mountpoint, 0);
 		if (se->auto_unmount_fd < 0) {
 			fuse_kern_umount_mountfd(mountfd);
 			err = -EIO;

@@ -56,8 +56,7 @@ int fuse_kern_mount_get_base_mtab_opts(const struct mount_opts *mo,
 
 /**
  * Mount using the new Linux mount API (fsopen/fsconfig/fsmount/move_mount)
- * @mnt: mountpoint, used for the /etc/mtab record (and as the move_mount
- *       target when @mnt_fd is -1)
+ * @mnt: mountpoint, used as the move_mount target when @mnt_fd is -1
  * @dest_mnt_fd: pre-resolved mountpoint fd to mount
  *          or -1 to resolve @mnt by path. A pinned fd closes the suid
  *          fusermount sync-init TOCTOU; in-process direct-mount callers pass -1.
@@ -68,7 +67,7 @@ int fuse_kern_mount_get_base_mtab_opts(const struct mount_opts *mo,
  * @source_dev: device name for building source string
  * @kernel_opts: kernel mount options applied via fsconfig()
  * @mtab_opts:  options recorded in /etc/mtab (or /run/mount/utab) via
- *              fuse_mnt_add_mount_helper(). May overlap with @kernel_opts
+ *              /bin/mount -f. May overlap with @kernel_opts
  *              because /etc/mtab is expected to display kernel-visible
  *              options; the overlap is filtered before fsconfig where
  *              needed and is idempotent at the kernel.
@@ -92,12 +91,12 @@ int fuse_kern_fsmount_mo(const char *mnt, const struct mount_opts *mo,
  * @mountfd fd returned by fsmount(), still open
  */
 void fuse_kern_umount_mountfd(int mountfd);
-int mount_fusermount_obtain_fd(const char *mountpoint,
-			       struct mount_opts *mo,
-			       const char *opts, int *sock_fd_out,
-			       pid_t *pid_out);
+int fuse_mount_fusermount_obtain_fd(const char *mountpoint,
+				    struct mount_opts *mo,
+				    const char *opts, int *sock_fd_out,
+				    pid_t *pid_out);
 
-int setup_auto_unmount(const char *mountpoint, int quiet);
+int fuse_setup_auto_unmount(const char *mountpoint, int quiet);
 
 int fuse_fusermount_proceed_mnt(int sock_fd);
 
@@ -110,8 +109,8 @@ int fuse_fusermount_proceed_mnt(int sock_fd);
  * @mount_attrs MOUNT_ATTR flags, built from MS_ flags
  * @return remaining MS_* flags
  */
-unsigned long ms_flags_to_mount_attrs(unsigned long ms_flags,
-				      unsigned int *mount_attrs);
+unsigned long fuse_ms_flags_to_mount_attrs(unsigned long ms_flags,
+					   unsigned int *mount_attrs);
 
 /**
  * Read and print kernel error messages from fsopen fd.
@@ -120,7 +119,7 @@ unsigned long ms_flags_to_mount_attrs(unsigned long ms_flags,
  *
  * @fd fsopen fd
  */
-void log_fsconfig_kmsg(int fd);
+void fuse_log_fsconfig_kmsg(int fd);
 
 /**
  * Apply VFS superblock (fsconfig) flags to the filesystem context.
@@ -129,13 +128,13 @@ void log_fsconfig_kmsg(int fd);
  * are handled separately via fsmount().
  *
  * Entries that have *both* legs (ro/rw) leave the MS_ bit in *ms_flags
- * so that ms_flags_to_mount_attrs() can also pick them up.
+ * so that fuse_ms_flags_to_mount_attrs() can also pick them up.
  *
  * @fsfd fsopen fd
  * @ms_flags flags to set, outvalue are the remaining flags
  * @return 0 on success, negative error code on failure
  */
-int set_fsconfig_ms_flags(int fsfd, unsigned long *ms_flags);
+int fuse_set_fsconfig_ms_flags(int fsfd, unsigned long *ms_flags);
 
 /**
  * fsopen() the base fuse filesystem type
@@ -190,7 +189,7 @@ int fuse_fsconfig_subtype(int fsfd, const char *subtype);
  * @value fd number of /dev/fuse, as a string
  * Returns 0 on success, negative error code on failure.
  */
-int apply_fsconfig_opt_fd(int fsfd, const char *value);
+int fuse_apply_fsconfig_opt_fd(int fsfd, const char *value);
 
 /**
  * Apply a key=value string option via fsconfig
@@ -203,7 +202,7 @@ int apply_fsconfig_opt_fd(int fsfd, const char *value);
  * @value value of mount option
  * Returns 0 on success, negative error code on failure.
  */
-int apply_fsconfig_opt_string(int fsfd, const char *key, const char *value);
+int fuse_apply_fsconfig_opt_string(int fsfd, const char *key, const char *value);
 
 /**
  * Parse kernel options string and apply via fsconfig
@@ -213,6 +212,6 @@ int apply_fsconfig_opt_string(int fsfd, const char *key, const char *value);
  * @opt filesystem mount option string
  * Returns 0 on success, negative error code on failure.
  */
-int apply_fsconfig_mount_opts(int fsfd, const char *opts);
+int fuse_apply_fsconfig_mount_opts(int fsfd, const char *opts);
 
 #endif /* FUSE_MOUNT_I_LINUX_H_ */

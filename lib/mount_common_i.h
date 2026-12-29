@@ -18,10 +18,10 @@ struct mount_opts;
 #define FUSE_MOUNT_FALLBACK_NEEDED (-2)
 
 /* Mount options management functions */
-struct mount_opts *parse_mount_opts(struct fuse_args *args);
-void destroy_mount_opts(struct mount_opts *mo);
+struct mount_opts *fuse_parse_mount_opts(struct fuse_args *args);
+void fuse_destroy_mount_opts(struct mount_opts *mo);
 
-unsigned int get_max_read(const struct mount_opts *o);
+unsigned int fuse_get_max_read(const struct mount_opts *o);
 char *fuse_mnt_kernel_opts(const struct mount_opts *mo);
 char *fuse_mnt_mtab_opts(const struct mount_opts *mo);
 unsigned int fuse_mnt_flags(const struct mount_opts *mo);

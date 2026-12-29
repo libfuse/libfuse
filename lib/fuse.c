@@ -2640,9 +2640,18 @@ static void fuse_lib_lookup(fuse_req_t req, fuse_ino_t parent,
 				}
 				dot->refctr++;
 			} else {
+				const struct node *node =
+					get_node(f, parent)->parent;
+
 				if (f->conf.debug)
 					fuse_log(FUSE_LOG_DEBUG, "LOOKUP-DOTDOT\n");
-				parent = get_node(f, parent)->parent->nodeid;
+				/* Removed since the kernel sent the request */
+				if (node == NULL) {
+					pthread_mutex_unlock(&f->lock);
+					reply_entry(req, &e, -ESTALE);
+					return;
+				}
+				parent = node->nodeid;
 			}
 			pthread_mutex_unlock(&f->lock);
 			name = NULL;
