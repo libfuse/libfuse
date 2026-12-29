@@ -1076,6 +1076,13 @@ size_t fuse_buf_size(const struct fuse_bufvec *bufv);
 /**
  * Copy data from one buffer vector to another
  *
+ * If an error occurs after part of the data has been copied, the
+ * number of bytes copied so far is returned and errno is left as
+ * the failed operation set it.  A write handler that answers a
+ * request with such a count sends a short write, which the kernel's
+ * write-back cache takes as complete: the rest of the data is lost
+ * and no error reaches the application.
+ *
  * @param dst destination buffer vector
  * @param src source buffer vector
  * @param flags flags controlling the copy
