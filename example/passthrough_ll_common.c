@@ -134,27 +134,34 @@ void lo_destroy(void *userdata)
 	}
 }
 
+/* Reads the attributes of an inode or open file, without a reply */
+static int lo_do_getattr(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi,
+			 struct stat *buf)
+{
+	int fd = fi ? fi->fh : lo_fd(req, ino);
+	int res;
+
+	res = fstatat(fd, "", buf, AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW);
+	return res == -1 ? -errno : 0;
+}
+
 static void lo_getattr(fuse_req_t req, fuse_ino_t ino,
 			     struct fuse_file_info *fi)
 {
 	int res;
 	struct stat buf;
 	struct lo_data *lo = lo_data(req);
-	int fd = fi ? fi->fh : lo_fd(req, ino);
 
-	(void) fi;
-
-	res = fstatat(fd, "", &buf, AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW);
-	if (res == -1)
-		return (void) fuse_reply_err(req, errno);
+	res = lo_do_getattr(req, ino, fi, &buf);
+	if (res)
+		return (void) fuse_reply_err(req, -res);
 
 	fuse_reply_attr(req, &buf, lo->timeout);
 }
 
-void lo_setattr(fuse_req_t req, fuse_ino_t ino, struct stat *attr, int valid,
-		struct fuse_file_info *fi)
+int lo_do_setattr(fuse_req_t req, fuse_ino_t ino, struct stat *attr, int valid,
+		  struct fuse_file_info *fi, struct stat *new_attr)
 {
-	int saverr;
 	char procname[64];
 	struct lo_inode *inode = lo_inode(req, ino);
 	int ifd = inode->fd;
@@ -219,11 +226,24 @@ void lo_setattr(fuse_req_t req, fuse_ino_t ino, struct stat *attr, int valid,
 			goto out_err;
 	}
 
-	return lo_getattr(req, ino, fi);
+	return lo_do_getattr(req, ino, fi, new_attr);
 
 out_err:
-	saverr = errno;
-	fuse_reply_err(req, saverr);
+	return -errno;
+}
+
+void lo_setattr(fuse_req_t req, fuse_ino_t ino, struct stat *attr, int valid,
+		struct fuse_file_info *fi)
+{
+	struct lo_data *lo = lo_data(req);
+	struct stat new_attr;
+	int res;
+
+	res = lo_do_setattr(req, ino, attr, valid, fi, &new_attr);
+	if (res)
+		return (void) fuse_reply_err(req, -res);
+
+	fuse_reply_attr(req, &new_attr, lo->timeout);
 }
 
 static struct lo_inode *lo_find(struct lo_data *lo, struct stat *st)
@@ -374,34 +394,35 @@ static void lo_lookup(fuse_req_t req, fuse_ino_t parent, const char *name)
 		fuse_reply_entry(req, &e);
 }
 
+int lo_do_mknod(fuse_req_t req, fuse_ino_t parent, const char *name, mode_t mode,
+		dev_t rdev, const char *link, struct fuse_entry_param *e)
+{
+	struct lo_inode *dir = lo_inode(req, parent);
+	int res;
+
+	res = mknod_wrapper(dir->fd, name, link, mode, rdev);
+	if (res == -1)
+		return -errno;
+
+	return -lo_do_lookup(req, parent, name, e);
+}
+
 static void lo_mknod_symlink(fuse_req_t req, fuse_ino_t parent,
 			     const char *name, mode_t mode, dev_t rdev,
 			     const char *link)
 {
 	int res;
-	int saverr;
-	struct lo_inode *dir = lo_inode(req, parent);
 	struct fuse_entry_param e;
 
-	res = mknod_wrapper(dir->fd, name, link, mode, rdev);
-
-	saverr = errno;
-	if (res == -1)
-		goto out;
-
-	saverr = lo_do_lookup(req, parent, name, &e);
-	if (saverr)
-		goto out;
+	res = lo_do_mknod(req, parent, name, mode, rdev, link, &e);
+	if (res)
+		return (void) fuse_reply_err(req, -res);
 
 	if (lo_debug(req))
 		fuse_log(FUSE_LOG_DEBUG, "  %lli/%s -> %lli\n",
 			(unsigned long long) parent, name, (unsigned long long) e.ino);
 
 	fuse_reply_entry(req, &e);
-	return;
-
-out:
-	fuse_reply_err(req, saverr);
 }
 
 static void lo_mknod(fuse_req_t req, fuse_ino_t parent,
@@ -559,17 +580,28 @@ void lo_forget_multi(fuse_req_t req, size_t count,
 	fuse_reply_none(req);
 }
 
+int lo_do_readlink(fuse_req_t req, fuse_ino_t ino, char *buf, size_t size)
+{
+	ssize_t res;
+
+	res = readlinkat(lo_fd(req, ino), "", buf, size);
+	if (res == -1)
+		return -errno;
+
+	if (res == (ssize_t)size)
+		return -ENAMETOOLONG;
+
+	return res;
+}
+
 void lo_readlink(fuse_req_t req, fuse_ino_t ino)
 {
 	char buf[PATH_MAX + 1];
 	int res;
 
-	res = readlinkat(lo_fd(req, ino), "", buf, sizeof(buf));
-	if (res == -1)
-		return (void) fuse_reply_err(req, errno);
-
-	if (res == sizeof(buf))
-		return (void) fuse_reply_err(req, ENAMETOOLONG);
+	res = lo_do_readlink(req, ino, buf, sizeof(buf));
+	if (res < 0)
+		return (void) fuse_reply_err(req, -res);
 
 	buf[res] = '\0';
 
@@ -626,23 +658,13 @@ static int is_dot_or_dotdot(const char *name)
 				  (name[1] == '.' && name[2] == '\0'));
 }
 
-static void lo_do_readdir(fuse_req_t req, fuse_ino_t ino, size_t size,
-			  off_t offset, struct fuse_file_info *fi, int plus)
+ssize_t lo_do_readdir(fuse_req_t req, fuse_ino_t ino, char *buf, size_t size,
+		      off_t offset, struct fuse_file_info *fi, int plus)
 {
 	struct lo_dirp *d = lo_dirp(fi);
-	char *buf;
-	char *p;
+	char *p = buf;
 	size_t rem = size;
 	int err;
-
-	(void) ino;
-
-	buf = calloc(1, size);
-	if (!buf) {
-		err = ENOMEM;
-		goto error;
-	}
-	p = buf;
 
 	if (offset != d->offset) {
 		if (offset == 0)
@@ -716,30 +738,50 @@ error:
 	// counts for the entries that are already in the buffer. So we
 	// return what we've collected until that point.
 	if (err && rem == size)
-		fuse_reply_err(req, err);
+		return -err;
+	return size - rem;
+}
+
+static void lo_reply_readdir(fuse_req_t req, fuse_ino_t ino, size_t size,
+			     off_t offset, struct fuse_file_info *fi, int plus)
+{
+	ssize_t res = -ENOMEM;
+	char *buf;
+
+	buf = calloc(1, size);
+	if (buf)
+		res = lo_do_readdir(req, ino, buf, size, offset, fi, plus);
+	if (res < 0)
+		fuse_reply_err(req, -res);
 	else
-		fuse_reply_buf(req, buf, size - rem);
+		fuse_reply_buf(req, buf, res);
 	free(buf);
 }
 
 void lo_readdir(fuse_req_t req, fuse_ino_t ino, size_t size, off_t offset,
 		struct fuse_file_info *fi)
 {
-	lo_do_readdir(req, ino, size, offset, fi, 0);
+	lo_reply_readdir(req, ino, size, offset, fi, 0);
 }
 
 void lo_readdirplus(fuse_req_t req, fuse_ino_t ino, size_t size, off_t offset,
 		    struct fuse_file_info *fi)
 {
-	lo_do_readdir(req, ino, size, offset, fi, 1);
+	lo_reply_readdir(req, ino, size, offset, fi, 1);
+}
+
+void lo_do_releasedir(struct fuse_file_info *fi)
+{
+	struct lo_dirp *d = lo_dirp(fi);
+
+	closedir(d->dp);
+	free(d);
 }
 
 void lo_releasedir(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi)
 {
-	struct lo_dirp *d = lo_dirp(fi);
 	(void) ino;
-	closedir(d->dp);
-	free(d);
+	lo_do_releasedir(fi);
 	fuse_reply_err(req, 0);
 }
 
@@ -960,14 +1002,22 @@ static void lo_write_buf(fuse_req_t req, fuse_ino_t ino,
 		fuse_reply_write(req, (size_t) res);
 }
 
+int lo_do_statfs(fuse_req_t req, fuse_ino_t ino, struct statvfs *stbuf)
+{
+	int res;
+
+	res = fstatvfs(lo_fd(req, ino), stbuf);
+	return res == -1 ? -errno : 0;
+}
+
 void lo_statfs(fuse_req_t req, fuse_ino_t ino)
 {
 	int res;
 	struct statvfs stbuf;
 
-	res = fstatvfs(lo_fd(req, ino), &stbuf);
-	if (res == -1)
-		fuse_reply_err(req, errno);
+	res = lo_do_statfs(req, ino, &stbuf);
+	if (res)
+		fuse_reply_err(req, -res);
 	else
 		fuse_reply_statfs(req, &stbuf);
 }
@@ -1045,11 +1095,21 @@ out:
 	goto out_free;
 }
 
+ssize_t lo_do_listxattr(fuse_req_t req, fuse_ino_t ino, char *value, size_t size)
+{
+	char procname[64];
+	struct lo_inode *inode = lo_inode(req, ino);
+	ssize_t ret;
+
+	sprintf(procname, "/proc/self/fd/%i", inode->fd);
+
+	ret = listxattr(procname, value, size);
+	return ret == -1 ? -errno : ret;
+}
+
 void lo_listxattr(fuse_req_t req, fuse_ino_t ino, size_t size)
 {
 	char *value = NULL;
-	char procname[64];
-	struct lo_inode *inode = lo_inode(req, ino);
 	ssize_t ret;
 	int saverr;
 
@@ -1062,25 +1122,23 @@ void lo_listxattr(fuse_req_t req, fuse_ino_t ino, size_t size)
 			 __func__, ino, size);
 	}
 
-	sprintf(procname, "/proc/self/fd/%i", inode->fd);
-
 	if (size) {
+		saverr = ENOMEM;
 		value = malloc(size);
 		if (!value)
-			goto out_err;
+			goto out;
 
-		ret = listxattr(procname, value, size);
-		if (ret == -1)
-			goto out_err;
-		saverr = 0;
-		if (ret == 0)
+		ret = lo_do_listxattr(req, ino, value, size);
+		saverr = ret < 0 ? -ret : 0;
+		if (ret <= 0)
 			goto out;
 
 		fuse_reply_buf(req, value, ret);
 	} else {
-		ret = listxattr(procname, NULL, 0);
-		if (ret == -1)
-			goto out_err;
+		ret = lo_do_listxattr(req, ino, NULL, 0);
+		saverr = -ret;
+		if (ret < 0)
+			goto out;
 
 		fuse_reply_xattr(req, ret);
 	}
@@ -1088,8 +1146,6 @@ out_free:
 	free(value);
 	return;
 
-out_err:
-	saverr = errno;
 out:
 	fuse_reply_err(req, saverr);
 	goto out_free;
@@ -1121,11 +1177,20 @@ out:
 	fuse_reply_err(req, saverr);
 }
 
-void lo_removexattr(fuse_req_t req, fuse_ino_t ino, const char *name)
+int lo_do_removexattr(fuse_req_t req, fuse_ino_t ino, const char *name)
 {
 	char procname[64];
 	struct lo_inode *inode = lo_inode(req, ino);
-	ssize_t ret;
+	int ret;
+
+	sprintf(procname, "/proc/self/fd/%i", inode->fd);
+
+	ret = removexattr(procname, name);
+	return ret == -1 ? -errno : 0;
+}
+
+void lo_removexattr(fuse_req_t req, fuse_ino_t ino, const char *name)
+{
 	int saverr;
 
 	saverr = ENOSYS;
@@ -1137,16 +1202,22 @@ void lo_removexattr(fuse_req_t req, fuse_ino_t ino, const char *name)
 			 __func__, ino, name);
 	}
 
-	sprintf(procname, "/proc/self/fd/%i", inode->fd);
-
-	ret = removexattr(procname, name);
-	saverr = ret == -1 ? errno : 0;
+	saverr = -lo_do_removexattr(req, ino, name);
 
 out:
 	fuse_reply_err(req, saverr);
 }
 
 #ifdef HAVE_COPY_FILE_RANGE
+ssize_t lo_do_copy_file_range(int fd_in, off_t off_in, int fd_out, off_t off_out,
+			      size_t len, int flags)
+{
+	ssize_t res;
+
+	res = copy_file_range(fd_in, &off_in, fd_out, &off_out, len, flags);
+	return res < 0 ? -errno : res;
+}
+
 void lo_copy_file_range(fuse_req_t req, fuse_ino_t ino_in, off_t off_in,
 			struct fuse_file_info *fi_in, fuse_ino_t ino_out,
 			off_t off_out, struct fuse_file_info *fi_out,
@@ -1163,26 +1234,33 @@ void lo_copy_file_range(fuse_req_t req, fuse_ino_t ino_in, off_t off_in,
 			(unsigned long long)fi_out->fh, (intmax_t) off_out,
 			len, flags);
 
-	res = copy_file_range(fi_in->fh, &off_in, fi_out->fh, &off_out, len,
-			      flags);
+	res = lo_do_copy_file_range(fi_in->fh, off_in, fi_out->fh, off_out, len,
+				    flags);
 	if (res < 0)
-		fuse_reply_err(req, errno);
+		fuse_reply_err(req, -res);
 	else
 		fuse_reply_write(req, res);
 }
 #endif
 
+int lo_do_lseek(int fd, off_t off, int whence, off_t *new_off)
+{
+	*new_off = lseek(fd, off, whence);
+	return *new_off == -1 ? -errno : 0;
+}
+
 void lo_lseek(fuse_req_t req, fuse_ino_t ino, off_t off, int whence,
 	      struct fuse_file_info *fi)
 {
-	off_t res;
+	off_t new_off;
+	int res;
 
 	(void)ino;
-	res = lseek(fi->fh, off, whence);
-	if (res != -1)
-		fuse_reply_lseek(req, res);
+	res = lo_do_lseek(fi->fh, off, whence, &new_off);
+	if (!res)
+		fuse_reply_lseek(req, new_off);
 	else
-		fuse_reply_err(req, errno);
+		fuse_reply_err(req, -res);
 }
 
 #ifdef HAVE_STATX

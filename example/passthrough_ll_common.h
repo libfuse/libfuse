@@ -13,6 +13,7 @@
 #include <fuse_lowlevel.h>
 #include <pthread.h>
 #include <stdbool.h>
+#include <sys/statvfs.h>
 
 struct lo_inode {
 	struct lo_inode *next; /* protected by lo->mutex */
@@ -107,6 +108,30 @@ void lo_copy_file_range(fuse_req_t req, fuse_ino_t ino_in, off_t off_in,
 #endif
 void lo_lseek(fuse_req_t req, fuse_ino_t ino, off_t off, int whence,
 	      struct fuse_file_info *fi);
+
+/*
+ * The system calls of the function with the same name without "do_". They send
+ * no reply, so that a thread that must not reply can call them. They return
+ * a negative errno on failure, otherwise 0 or the number of bytes.
+ */
+int lo_do_setattr(fuse_req_t req, fuse_ino_t ino, struct stat *attr, int valid,
+		  struct fuse_file_info *fi, struct stat *new_attr);
+int lo_do_mknod(fuse_req_t req, fuse_ino_t parent, const char *name, mode_t mode,
+		dev_t rdev, const char *link, struct fuse_entry_param *e);
+int lo_do_readlink(fuse_req_t req, fuse_ino_t ino, char *buf, size_t size);
+
+/* Also for readdirplus: @plus adds a lookup reference for each entry in @buf */
+ssize_t lo_do_readdir(fuse_req_t req, fuse_ino_t ino, char *buf, size_t size,
+		      off_t offset, struct fuse_file_info *fi, int plus);
+void lo_do_releasedir(struct fuse_file_info *fi);
+int lo_do_statfs(fuse_req_t req, fuse_ino_t ino, struct statvfs *stbuf);
+ssize_t lo_do_listxattr(fuse_req_t req, fuse_ino_t ino, char *value, size_t size);
+int lo_do_removexattr(fuse_req_t req, fuse_ino_t ino, const char *name);
+#ifdef HAVE_COPY_FILE_RANGE
+ssize_t lo_do_copy_file_range(int fd_in, off_t off_in, int fd_out, off_t off_out,
+			      size_t len, int flags);
+#endif
+int lo_do_lseek(int fd, off_t off, int whence, off_t *new_off);
 
 int lo_lookup_inode(struct lo_data *lo, int fd, struct fuse_entry_param *entry);
 void lo_open_flags(struct lo_data *lo, struct fuse_file_info *fi);
