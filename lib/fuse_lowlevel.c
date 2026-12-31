@@ -588,7 +588,8 @@ size_t fuse_add_direntry_plus(fuse_req_t req, char *buf, size_t bufsize,
 }
 
 static void fill_open(struct fuse_open_out *arg,
-		      const struct fuse_file_info *f)
+		      const struct fuse_file_info *f,
+		      const struct fuse_session *se)
 {
 	arg->fh = f->fh;
 	if (f->backing_id > 0) {
@@ -605,6 +606,16 @@ static void fill_open(struct fuse_open_out *arg,
 		arg->open_flags |= FOPEN_NONSEEKABLE;
 	if (f->noflush)
 		arg->open_flags |= FOPEN_NOFLUSH;
+	if (f->io_uring_zero_copy && se->uring.app_owned) {
+		arg->open_flags |= FOPEN_IO_URING_ZERO_COPY;
+	} else if (f->io_uring_zero_copy) {
+		static atomic_bool logged;
+		const bool was_logged = atomic_exchange(&logged, true);
+
+		if (!was_logged)
+			fuse_log(FUSE_LOG_ERR,
+				 "fuse: io_uring_zero_copy ignored, it needs fuse_uring_use_app_rings()\n");
+	}
 	if (f->parallel_direct_writes)
 		arg->open_flags |= FOPEN_PARALLEL_DIRECT_WRITES;
 	/*
@@ -642,7 +653,7 @@ int fuse_reply_create(fuse_req_t req, const struct fuse_entry_param *e,
 
 	memset(buf, 0, sizeof(buf));
 	fill_entry(earg, e);
-	fill_open(oarg, f);
+	fill_open(oarg, f, req->se);
 	return send_reply_ok(req, buf,
 			     entrysize + sizeof(struct fuse_open_out));
 }
@@ -697,7 +708,7 @@ int fuse_reply_open(fuse_req_t req, const struct fuse_file_info *f)
 	struct fuse_open_out arg;
 
 	memset(&arg, 0, sizeof(arg));
-	fill_open(&arg, f);
+	fill_open(&arg, f, req->se);
 	return send_reply_ok(req, &arg, sizeof(arg));
 }
 
@@ -3865,6 +3876,12 @@ int fuse_uring_use_app_rings(struct fuse_session *se,
 	return -ENOTSUP;
 }
 
+int fuse_req_get_zero_copy_index(fuse_req_t req)
+{
+	(void)req;
+	return -1;
+}
+
 size_t fuse_app_uring_get_entry_size(void)
 {
 	return 0;
@@ -4445,12 +4462,17 @@ void fuse_session_process_uring_cqe(struct fuse_session *se, int qid,
 				    struct fuse_in_header *in, void *op_in,
 				    void *op_payload, size_t payload_len)
 {
+	const int zero_copy_index = fuse_req_get_zero_copy_index(req);
 	int err;
 
 	/* For io_uring, extensions are in the payload buffer, not appended to 'in' header. */
 	fuse_session_in2req(req, in);
 	if (in->total_extlen)
 		fuse_req_parse_extensions(req, in->total_extlen, op_payload, payload_len);
+
+	// For zero copy, a write handler that uses op_payload would write wrong data to the file.
+	if (in->opcode == FUSE_WRITE && zero_copy_index >= 0)
+		op_payload = NULL;
 
 	if (se->debug && req->secctx_len > 0) {
 		fuse_log(FUSE_LOG_DEBUG,

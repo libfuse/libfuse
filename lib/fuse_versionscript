@@ -266,6 +266,7 @@ FUSE_3.19 {
 		# Only for application-owned io_uring rings
 		fuse_uring_use_app_rings;
 		fuse_get_session_exit_fd;
+		fuse_req_get_zero_copy_index;
 		fuse_app_uring_get_entry;
 		fuse_app_uring_get_entry_size;
 		fuse_app_uring_add_bufpool;

@@ -61,6 +61,13 @@ struct fuse_ring_ent {
 
 	enum fuse_uring_cmd last_cmd;
 
+	/*
+	 * Fixed buffer slot in the application's ring where the kernel puts
+	 * the pages of a zero-copy READ or WRITE. Unused without
+	 * FUSE_URING_QUEUE_ZERO_COPY.
+	 */
+	uint16_t zero_copy_index;
+
 	/* header and payload */
 	struct iovec iov[2];
 };
@@ -138,6 +145,16 @@ struct fuse_ring_queue {
 		 * kernel only after that.
 		 */
 		bool app_setup_pending;
+
+		/*
+		 * FUSE_URING_QUEUE_ZERO_COPY is set for this queue: files opened
+		 * with fi->io_uring_zero_copy are read and written without
+		 * copying the data to a payload buffer
+		 */
+		bool app_zero_copy;
+
+		/* Fixed buffer slot of the first entry, the others follow */
+		unsigned int app_zero_copy_base;
 	};
 
 	size_t max_entries;
@@ -336,6 +353,8 @@ static void fuse_uring_app_sqe_fill(struct fuse_ring_queue *queue,
 	switch (cmd_op) {
 	case FUSE_IO_URING_CMD_ADD_QUEUE:
 		fuse_uring_sqe_set_req_data(cmd, queue->qid, 0);
+		if (queue->app_zero_copy)
+			cmd->flags = FUSE_URING_ZERO_COPY;
 		break;
 	case FUSE_IO_URING_CMD_ADD_BUFPOOL:
 		fuse_uring_sqe_set_req_data(cmd, queue->qid, 0);
@@ -344,6 +363,8 @@ static void fuse_uring_app_sqe_fill(struct fuse_ring_queue *queue,
 		break;
 	case FUSE_IO_URING_CMD_REGISTER:
 		fuse_uring_register_sqe_fill(queue, ent, sqe);
+		if (queue->app_zero_copy)
+			cmd->ent_zero_copy_buf_index = ent->zero_copy_index;
 		break;
 	case FUSE_IO_URING_CMD_COMMIT_AND_FETCH:
 		fuse_uring_sqe_set_req_data(cmd, queue->qid, ent->req_commit_id);
@@ -448,6 +469,9 @@ int fuse_req_get_payload(fuse_req_t req, char **payload, size_t *payload_sz,
 
 	ring_ent = container_of(req, struct fuse_ring_ent, req);
 
+	if (ring_ent->req_header->ring_ent_in_out.flags & FUSE_URING_ENT_ZERO_COPY)
+		return -ENODATA;
+
 	*payload = ring_ent->op_payload;
 	*payload_sz = ring_ent->req_payload_sz;
 
@@ -456,6 +480,18 @@ int fuse_req_get_payload(fuse_req_t req, char **payload, size_t *payload_sz,
 		*mem_handle = ring_ent->ring_queue->app_payload_mem_handle;
 
 	return 0;
+}
+
+int fuse_req_get_zero_copy_index(fuse_req_t req)
+{
+	const struct fuse_ring_ent *ent;
+
+	if (!req->flags.is_uring)
+		return -1;
+	ent = container_of(req, struct fuse_ring_ent, req);
+	if (!(ent->req_header->ring_ent_in_out.flags & FUSE_URING_ENT_ZERO_COPY))
+		return -1;
+	return ent->zero_copy_index;
 }
 
 size_t fuse_app_uring_get_entry_size(void)
@@ -1251,7 +1287,11 @@ static void fuse_uring_dispatch_request(struct fuse_ring_ent *ent)
 		abort();
 	}
 
-	if (queue->use_bufpool) {
+	if ((ent_in_out->flags & FUSE_URING_ENT_ZERO_COPY) &&
+	    in->opcode == FUSE_READ) {
+		/* The kernel assigns no pool buffer to a zero-copy read. */
+		ent->op_payload = NULL;
+	} else if (queue->use_bufpool) {
 		/*
 		 * The buffer the kernel picked for this request out of the
 		 * bufpool.
@@ -1833,6 +1873,13 @@ void fuse_app_uring_process_cqe(struct fuse_ring_ent *ent,
 	if (err == -EAGAIN || err == -EINTR) {
 		/* keep the same command and fill another SQE for it */
 		fuse_uring_app_sqe_fill(queue, ent, ent->last_cmd);
+	} else if (err == -EPERM && queue->app_zero_copy &&
+		   ent->last_cmd == FUSE_IO_URING_CMD_ADD_QUEUE) {
+		fuse_log(FUSE_LOG_WARNING,
+			 "fuse: qid=%d: no CAP_SYS_ADMIN, zero copy is off\n",
+			 queue->qid);
+		queue->app_zero_copy = false;
+		fuse_uring_app_sqe_fill(queue, ent, FUSE_IO_URING_CMD_ADD_QUEUE);
 	} else if (err) {
 		/* -ENOTCONN: the kernel aborted the connection at umount */
 		if (err != -ENOTCONN) {
@@ -1954,7 +2001,7 @@ int fuse_app_uring_prepare_queue(struct fuse_session *se, unsigned int qid,
 		return -EALREADY;
 	if (!params || !params->fuqp_max_entries ||
 	    params->fuqp_max_entries > FUSE_URING_MAX_ENTRIES ||
-	    params->fuqp_flags & ~FUSE_URING_QUEUE_BUFPOOL)
+	    params->fuqp_flags & ~(FUSE_URING_QUEUE_BUFPOOL | FUSE_URING_QUEUE_ZERO_COPY))
 		return -EINVAL;
 
 	// An application that leaves garbage in fuqp_reserved might break with a newer libfuse.
@@ -1968,11 +2015,17 @@ int fuse_app_uring_prepare_queue(struct fuse_session *se, unsigned int qid,
 	}
 
 	queue->use_bufpool = params->fuqp_flags & FUSE_URING_QUEUE_BUFPOOL;
+	queue->app_zero_copy = params->fuqp_flags & FUSE_URING_QUEUE_ZERO_COPY;
 	if (queue->use_bufpool && !(se->conn.want_ext & FUSE_CAP_IO_URING_BUFPOOL))
 		return -EOPNOTSUPP;
+	if (queue->app_zero_copy &&
+	    (!queue->use_bufpool || params->fuqp_zero_copy_base > UINT16_MAX ||
+	     params->fuqp_max_entries - 1 > UINT16_MAX - params->fuqp_zero_copy_base))
+		return -EINVAL;
 
 	queue->app_fuse_fd_index = params->fuqp_fuse_fd_index;
 	queue->max_entries = params->fuqp_max_entries;
+	queue->app_zero_copy_base = params->fuqp_zero_copy_base;
 	res = fuse_uring_queue_alloc_buffers(queue);
 	if (res)
 		fuse_session_exit(se);
@@ -2037,6 +2090,9 @@ int fuse_app_uring_register_entry(struct fuse_session *se, unsigned int qid,
 	res = fuse_uring_setup_ent(queue, ent, entry_idx);
 	if (res)
 		return res;
+
+	if (queue->app_zero_copy)
+		ent->zero_copy_index = queue->app_zero_copy_base + entry_idx;
 
 	queue->ent[entry_idx] = ent;
 	queue->app_nr_entries++;

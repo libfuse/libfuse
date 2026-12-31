@@ -153,6 +153,16 @@ int fuse_get_session_exit_fd(const struct fuse_session *se);
  */
 #define FUSE_URING_QUEUE_BUFPOOL (1U << 0)
 
+/**
+ * READ/WRITE pages in fixed buffer slot fuqp_zero_copy_base + entry index.
+ * Needs CAP_SYS_ADMIN, FUSE_URING_QUEUE_BUFPOOL and
+ * io_uring_register_buffers_sparse() on the ring.
+ *
+ * Without CAP_SYS_ADMIN the data is copied and fuse_req_get_zero_copy_index()
+ * returns -1.
+ */
+#define FUSE_URING_QUEUE_ZERO_COPY (1U << 1)
+
 /** Parameters of fuse_app_uring_prepare_queue() */
 struct fuse_uring_queue_params {
 	/**
@@ -166,6 +176,24 @@ struct fuse_uring_queue_params {
 
 	/** FUSE_URING_QUEUE_* flags */
 	unsigned int fuqp_flags;
+
+	/**
+	 * Only for FUSE_URING_QUEUE_ZERO_COPY: number of the first fixed
+	 * buffer slot of this queue. The queue uses fuqp_max_entries slots.
+	 *
+	 * One queue on the ring: 0.
+	 * Several queues on the ring: count up by fuqp_max_entries.
+	 *
+	 * Example, 3 queues with fuqp_max_entries = 8 on one ring:
+	 *   io_uring_register_buffers_sparse(ring, 24)    3 * 8 slots
+	 *   1st queue: fuqp_zero_copy_base = 0            slots  0 to  7
+	 *   2nd queue: fuqp_zero_copy_base = 8            slots  8 to 15
+	 *   3rd queue: fuqp_zero_copy_base = 16           slots 16 to 23
+	 *
+	 * For own fixed buffers on the same ring, reserve more slots and use
+	 * only those, here from slot 24.
+	 */
+	unsigned int fuqp_zero_copy_base;
 
 	/** Set to zero */
 	uint64_t fuqp_reserved[4];
@@ -226,8 +254,9 @@ size_t fuse_app_uring_get_bufpool_chunk_sz(const struct fuse_session *se);
  *         -ENODEV when the application did not request to own the rings,
  *         when io-uring is not enabled, or after the session stopped;
  *         -EINVAL for @p qid out of range, NULL @p params,
- *         fuqp_max_entries 0 or above 32768, unknown flags, or non-zero
- *         fuqp_reserved;
+ *         fuqp_max_entries 0 or above 32768, unknown flags, non-zero
+ *         fuqp_reserved, zero copy without FUSE_URING_QUEUE_BUFPOOL, or
+ *         zero-copy slots beyond index 65535;
  *         -EALREADY when the queue is already prepared;
  *         -EOPNOTSUPP for FUSE_URING_QUEUE_BUFPOOL without
  *         FUSE_CAP_IO_URING_BUFPOOL;
