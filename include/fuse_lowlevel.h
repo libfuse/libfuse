@@ -2571,7 +2571,8 @@ bool fuse_req_is_uring(fuse_req_t req);
  * @param payload pointer to the payload
  * @param payload_sz size of the payload
  * @param mem_handle receives the handle from alloc_payload_mem of
- *        struct fuse_uring_app_ops, NULL without that hook; may be NULL
+ *        struct fuse_uring_app_ops or from struct fuse_uring_bufpool, NULL
+ *        without a handle; may be NULL
  * @return 0 on success;
  *         -EINVAL when @p req did not come through io-uring;
  *         -ENOTSUP when libfuse is built without io-uring

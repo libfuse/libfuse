@@ -3876,6 +3876,12 @@ struct fuse_ring_ent *fuse_app_uring_get_entry(fuse_req_t req)
 	return NULL;
 }
 
+size_t fuse_app_uring_get_bufpool_chunk_sz(const struct fuse_session *se)
+{
+	(void)se;
+	return 0;
+}
+
 int fuse_app_uring_get_nr_queues(const struct fuse_session *se)
 {
 	(void)se;
@@ -3899,6 +3905,15 @@ int fuse_app_uring_prepare_queue(struct fuse_session *se, unsigned int qid,
 				 const struct fuse_uring_queue_params *params)
 {
 	(void)params;
+	(void)qid;
+	(void)se;
+	return -ENOTSUP;
+}
+
+int fuse_app_uring_add_bufpool(struct fuse_session *se, unsigned int qid,
+			       const struct fuse_uring_bufpool *pool)
+{
+	(void)pool;
 	(void)qid;
 	(void)se;
 	return -ENOTSUP;
