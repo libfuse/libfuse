@@ -297,7 +297,7 @@ void fuse_free_req(fuse_req_t req)
 		pthread_mutex_unlock(&se->lock);
 	}
 
-	/* A uring entry is embedded in its queue and never destroyed here. */
+	/* A uring entry belongs to its queue and is never destroyed here. */
 	if (!is_uring && !ctr)
 		destroy_req(req);
 }

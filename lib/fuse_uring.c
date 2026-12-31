@@ -107,8 +107,8 @@ struct fuse_ring_queue {
 	/* one for the pool, one per entry handed to the application */
 	_Atomic int ref_cnt;
 
-	/* size depends on queue depth */
-	struct fuse_ring_ent ent[];
+	/* Array of queue_depth pointers, every entry is allocated on its own */
+	struct fuse_ring_ent **ent;
 };
 
 /**
@@ -147,9 +147,6 @@ struct fuse_ring_pool {
 	 */
 	size_t payload_chunk_sz;
 
-	/* size of a single queue */
-	size_t queue_mem_size;
-
 	unsigned int started_threads;
 	unsigned int failed_threads;
 
@@ -163,21 +160,10 @@ struct fuse_ring_pool {
 	struct fuse_ring_queue *queues;
 };
 
-static size_t
-fuse_ring_queue_size(const size_t q_depth)
-{
-	const size_t req_size = sizeof(struct fuse_ring_ent) * q_depth;
-
-	return sizeof(struct fuse_ring_queue) + req_size;
-}
-
 static struct fuse_ring_queue *
 fuse_uring_get_queue(struct fuse_ring_pool *fuse_ring, int qid)
 {
-	void *ptr =
-		((char *)fuse_ring->queues) + (qid * fuse_ring->queue_mem_size);
-
-	return ptr;
+	return &fuse_ring->queues[qid];
 }
 
 /**
@@ -607,11 +593,17 @@ static void fuse_uring_queue_destroy(struct fuse_ring_queue *queue)
 	if (queue->ring.ring_fd != -1)
 		io_uring_queue_exit(&queue->ring);
 
-	for (size_t idx = 0; idx < fuse_ring->queue_depth; idx++) {
-		struct fuse_ring_ent *ent = &queue->ent[idx];
+	for (size_t idx = 0; queue->ent && idx < fuse_ring->queue_depth; idx++) {
+		struct fuse_ring_ent *ent = queue->ent[idx];
 
-		munmap(ent->req_header, queue->req_header_sz);
+		/* fuse_uring_init_queue() failed before it allocated this entry */
+		if (!ent)
+			break;
+		if (ent->req_header)
+			munmap(ent->req_header, queue->req_header_sz);
+		free(ent);
 	}
+	free(queue->ent);
 
 	/* op_payload of every entry points into this */
 	if (queue->payload_mem != NULL)
@@ -820,8 +812,8 @@ static void fuse_uring_bind_ent_payloads(struct fuse_ring_queue *queue)
 	const struct fuse_ring_pool *ring = queue->ring_pool;
 
 	for (size_t idx = 0; idx < ring->queue_depth; idx++)
-		queue->ent[idx].op_payload = (char *)queue->payload_mem +
-					     idx * ring->payload_chunk_sz;
+		queue->ent[idx]->op_payload = (char *)queue->payload_mem +
+					      idx * ring->payload_chunk_sz;
 }
 
 /*
@@ -897,7 +889,7 @@ static int fuse_uring_register_queue(struct fuse_ring_queue *queue)
 	struct io_uring_sqe *sqe;
 
 	for (size_t idx = 0; idx < ring_pool->queue_depth; idx++) {
-		struct fuse_ring_ent *ent = &queue->ent[idx];
+		struct fuse_ring_ent *ent = queue->ent[idx];
 		int res;
 
 		res = fuse_uring_register_ent(queue, ent);
@@ -936,7 +928,6 @@ static struct fuse_ring_pool *fuse_create_ring(struct fuse_session *se)
 	bool use_bufpool = se->conn.want_ext & FUSE_CAP_IO_URING_BUFPOOL;
 	const size_t page_sz = sysconf(_SC_PAGESIZE);
 	size_t chunk_sz;
-	size_t queue_sz;
 
 	if (se->debug)
 		fuse_log(FUSE_LOG_DEBUG,
@@ -981,8 +972,7 @@ static struct fuse_ring_pool *fuse_create_ring(struct fuse_session *se)
 	fuse_ring->ref_cnt = 1;
 	fuse_session_get(se);
 
-	queue_sz = fuse_ring_queue_size(se->uring.q_depth);
-	fuse_ring->queues = calloc(1, queue_sz * nr_queues);
+	fuse_ring->queues = calloc(nr_queues, sizeof(*fuse_ring->queues));
 	if (fuse_ring->queues == NULL) {
 		fuse_log(FUSE_LOG_ERR, "Allocating the queues failed\n");
 		goto err;
@@ -996,7 +986,6 @@ static struct fuse_ring_pool *fuse_create_ring(struct fuse_session *se)
 	 */
 	fuse_ring->max_req_payload_sz = chunk_sz;
 	fuse_ring->payload_chunk_sz = chunk_sz;
-	fuse_ring->queue_mem_size = queue_sz;
 	fuse_ring->single_issuer = se->conn.io_uring_single_issuer;
 
 	/*
@@ -1336,9 +1325,18 @@ static int fuse_uring_init_queue(struct fuse_ring_queue *queue)
 	if (queue->use_bufpool)
 		fuse_uring_register_bufpool(queue);
 
+	queue->ent = calloc(ring->queue_depth, sizeof(*queue->ent));
+	if (!queue->ent)
+		return -ENOMEM;
+
 	for (size_t idx = 0; idx < ring->queue_depth; idx++) {
-		struct fuse_ring_ent *ring_ent = &queue->ent[idx];
-		struct fuse_req *req = &ring_ent->req;
+		struct fuse_ring_ent *ring_ent = calloc(1, sizeof(*ring_ent));
+		struct fuse_req *req;
+
+		if (!ring_ent)
+			return -ENOMEM;
+		queue->ent[idx] = ring_ent;
+		req = &ring_ent->req;
 
 		ring_ent->ring_queue = queue;
 
