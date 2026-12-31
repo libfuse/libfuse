@@ -254,7 +254,8 @@ Security model
 
         service_open_path = ext4 /dev/sd*
 
-    It refuses any other path with EPERM.
+    It refuses any other path with EPERM. It refuses a directory with
+    EISDIR, unless fuse.conf lists it.
 
   - The only setuid-root component is fuservicemount3, which performs just the
     mount and the file-descriptor hand-off.
