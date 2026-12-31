@@ -16,14 +16,14 @@
  * ring for a share of the FUSE queues of one NUMA node: libfuse fills its
  * FUSE commands into SQEs taken from the ring, and most handlers queue
  * their file operation on the same ring and reply from its completion.
- * Handlers without an io_uring opcode call the blocking
- * functions from passthrough_ll_common.c.
+ * System calls without an io_uring opcode run in a worker thread, one per
+ * reactor thread, which reports the result to its reactor thread.
  *
  * The reactor works like coroutines on one thread. A handler submits its
  * file operation and returns without waiting. Its request state stays in
  * struct app_io_req, and the complete callback there resumes the request
- * when the completion arrives. A blocking handler stalls every request on
- * the ring until its libc call returns.
+ * when the completion arrives. A blocking system call in a handler would stall
+ * every request on the ring until it returns.
  *
  * libfuse threads receive the requests from /dev/fuse and assign each one to a
  * reactor thread by its nodeid. On a kernel without FUSE over io-uring these
@@ -85,6 +85,82 @@
 
 struct dev_request;
 
+/* A system call without an io_uring opcode, a worker thread runs it */
+struct blocking_call {
+	/* Selects the system call and its arguments in the union */
+	enum fuse_opcode opcode;
+
+	/* The parent directory for mknod */
+	fuse_ino_t ino;
+
+	/* 0, a number of bytes or a negative errno */
+	int result;
+
+	/* Arguments, and results that do not fit into the result member */
+	union {
+		struct {
+			struct stat attr;
+			int valid;
+
+			/* The kernel sent no file handle if has_fi is false */
+			bool has_fi;
+			struct fuse_file_info fi;
+
+			/* Result: the attributes after the change */
+			struct stat new_attr;
+		} setattr;
+		struct {
+			const char *name;
+			mode_t mode;
+			dev_t rdev;
+
+			/* Result: the new inode */
+			struct fuse_entry_param entry;
+		} mknod;
+		struct {
+			/* Size of the payload buffer */
+			size_t size;
+		} readlink;
+		struct {
+			size_t size;
+			off_t offset;
+			struct fuse_file_info fi;
+		} readdir; /* also for readdirplus */
+		struct {
+			struct fuse_file_info fi;
+		} releasedir;
+		struct {
+			/* Result: the file system statistics */
+			struct statvfs stbuf;
+		} statfs;
+		struct {
+			size_t size;
+		} listxattr;
+		struct {
+			const char *name;
+		} removexattr;
+		struct {
+			int fd_in;
+			off_t off_in;
+			int fd_out;
+			off_t off_out;
+			size_t len;
+			int flags;
+
+			/* Result: bytes copied or a negative errno, might not fit an int */
+			ssize_t copied;
+		} copy_file_range;
+		struct {
+			int fd;
+			off_t off;
+			int whence;
+
+			/* Result: the offset that was found */
+			off_t new_off;
+		} lseek;
+	};
+};
+
 struct app_io_req {
 	/* FUSE request awaiting a reply */
 	fuse_req_t req;
@@ -119,7 +195,7 @@ struct app_io_req {
 	/* /proc/self/fd path for reopen, link and xattr */
 	char procname[64];
 
-	/* FUSE buffer for copied reads, writes and getxattr */
+	/* FUSE buffer for copied reads and writes, xattrs, readlink and readdir */
 	char *payload;
 
 	/* Original flock flags across nonblocking retries */
@@ -148,7 +224,13 @@ struct app_io_req {
 	struct iovec iovs[PTRLL_MAX_MERGED_IOS];
 	unsigned int nr_members;
 
-	/* An SQE or the merge queue holds this request, no reply was sent yet */
+	/* System call for the worker thread, with its result */
+	struct blocking_call call;
+
+	/* Entry in the queued or done list of a blocking_worker */
+	STAILQ_ENTRY(app_io_req) worker_next;
+
+	/* An SQE, the merge queue or the worker holds this request, no reply was sent yet */
 	bool step_pending;
 
 	/* Set for a request from /dev/fuse, NULL for one from a ring entry */
@@ -265,6 +347,27 @@ struct dev_request {
 };
 
 STAILQ_HEAD(dev_request_list, dev_request);
+STAILQ_HEAD(io_req_list, app_io_req);
+
+/* The thread that runs the blocking system calls of one reactor thread */
+struct blocking_worker {
+	pthread_t			thread;
+
+	/* Protects the members below */
+	pthread_mutex_t			lock;
+
+	/* The worker waits here while the queued list is empty */
+	pthread_cond_t			wakeup;
+
+	/* Requests whose system call did not start yet */
+	struct io_req_list		queued;
+
+	/* Requests with a result, the reactor thread has to reply to them */
+	struct io_req_list		done;
+
+	/* The worker has to end */
+	bool				stop;
+};
 
 enum sqe_type { SQE_FUSE, SQE_UNDERLYING_FS, SQE_TEARDOWN, SQE_DEV_EVENTFD, SQE_FREE };
 
@@ -326,14 +429,20 @@ struct reactor_thread {
 	struct dev_request_list		dev_reqs;
 	pthread_mutex_t			dev_reqs_lock;
 
-	/* libfuse threads write it after adding to dev_reqs, to wake up this thread */
+	/* Runs the system calls that would block this thread */
+	struct blocking_worker		worker;
+
+	/*
+	 * Wakes up this thread: libfuse threads write it after adding to
+	 * dev_reqs, the worker after adding to its done list.
+	 */
 	int				dev_eventfd;
 
 	/* Buffer for the read of dev_eventfd on the ring, the value is not used */
 	uint64_t			dev_eventfd_count;
 
-	/* dev_eventfd was written, ptrll_event_loop() has to run the dev_reqs */
-	bool				dev_reqs_assigned;
+	/* ptrll_event_loop() has to look at dev_reqs and the done list of the worker */
+	bool				dev_eventfd_written;
 
 	/* Request that ptrll_dev_req_handler() passes to a handler */
 	struct dev_request		*current_dev_req;
@@ -539,13 +648,24 @@ static struct dev_request *ptrll_get_free_dev_req(void)
 	return dev_req;
 }
 
+/* Makes a reactor thread look at the lists that other threads add requests to */
+static void ptrll_wake_reactor(struct reactor_thread *thread)
+{
+	int ret = eventfd_write(thread->dev_eventfd, 1);
+
+	if (ret) {
+		/* Cannot happen: the fd is open until ptrll_join(). */
+		fuse_log(FUSE_LOG_ERR, "eventfd_write(): %s\n", strerror(errno));
+		abort();
+	}
+}
+
 /* Lets a reactor thread run the handler for a request that a libfuse thread received */
 static void ptrll_assign_to_reactor(fuse_req_t req, const struct dev_handler_args *args)
 {
 	struct reactor_thread *thread = ptrll_thread_for_nodeid(args->ino);
 	struct dev_request *dev_req = ptrll_get_free_dev_req();
 	size_t len;
-	int ret;
 
 	if (!dev_req) {
 		fuse_reply_err(req, ENOTCONN);
@@ -595,13 +715,7 @@ static void ptrll_assign_to_reactor(fuse_req_t req, const struct dev_handler_arg
 	pthread_mutex_lock(&thread->dev_reqs_lock);
 	STAILQ_INSERT_TAIL(&thread->dev_reqs, dev_req, dev_next);
 	pthread_mutex_unlock(&thread->dev_reqs_lock);
-
-	ret = eventfd_write(thread->dev_eventfd, 1);
-	if (ret) {
-		/* Cannot happen: the fd is open until ptrll_join(). */
-		fuse_log(FUSE_LOG_ERR, "eventfd_write(): %s\n", strerror(errno));
-		abort();
-	}
+	ptrll_wake_reactor(thread);
 }
 
 /* Gives a /dev/fuse request without a pending step back to the pool */
@@ -637,7 +751,50 @@ static void ptrll_process_dev_requests(void)
 	}
 }
 
-/* Wakes this thread up when a libfuse thread assigns a request to it */
+/* Continues a request with the result of its SQE or of its blocking system call */
+static void ptrll_complete_io_req(struct app_io_req *io_req, int result)
+{
+	this_reactor->underlying_fs_inflight--;
+	io_req->step_pending = false;
+	io_req->complete(io_req, result);
+	ptrll_free_finished_dev_req(io_req);
+}
+
+/* Lets the worker run io_req->call, the ring thread then calls @complete with the result */
+static void ptrll_queue_to_worker(struct app_io_req *io_req,
+				  void (*complete)(struct app_io_req *, int))
+{
+	struct blocking_worker *worker = &this_reactor->worker;
+
+	io_req->complete = complete;
+	io_req->step_pending = true;
+	this_reactor->underlying_fs_inflight++;
+
+	pthread_mutex_lock(&worker->lock);
+	STAILQ_INSERT_TAIL(&worker->queued, io_req, worker_next);
+	pthread_cond_signal(&worker->wakeup);
+	pthread_mutex_unlock(&worker->lock);
+}
+
+/* Replies to the requests whose system call the worker has finished */
+static void ptrll_process_worker_done(void)
+{
+	struct blocking_worker *worker = &this_reactor->worker;
+	struct io_req_list done = STAILQ_HEAD_INITIALIZER(done);
+
+	pthread_mutex_lock(&worker->lock);
+	STAILQ_CONCAT(&done, &worker->done);
+	pthread_mutex_unlock(&worker->lock);
+
+	while (!STAILQ_EMPTY(&done)) {
+		struct app_io_req *io_req = STAILQ_FIRST(&done);
+
+		STAILQ_REMOVE_HEAD(&done, worker_next);
+		ptrll_complete_io_req(io_req, io_req->call.result);
+	}
+}
+
+/* Wakes this thread up when another thread calls ptrll_wake_reactor() for it */
 static void ptrll_arm_dev_eventfd(void)
 {
 	struct io_uring_sqe *sqe = ptrll_sqe_get();
@@ -650,7 +807,7 @@ static void ptrll_arm_dev_eventfd(void)
 /*
  * Passes one CQE to its owner: libfuse for a FUSE command, the request's
  * complete callback for file I/O, the teardown flag for the exit poll, the
- * dev_reqs_assigned flag for the eventfd.
+ * dev_eventfd_written flag for the eventfd.
  */
 static void ptrll_process_cqe(struct io_uring_cqe *cqe)
 {
@@ -666,14 +823,9 @@ static void ptrll_process_cqe(struct io_uring_cqe *cqe)
 		this_reactor->teardown = true;
 	} else if (type == SQE_DEV_EVENTFD) {
 		ptrll_arm_dev_eventfd();
-		this_reactor->dev_reqs_assigned = true;
+		this_reactor->dev_eventfd_written = true;
 	} else {
-		struct app_io_req *io_req = userdata;
-
-		this_reactor->underlying_fs_inflight--;
-		io_req->step_pending = false;
-		io_req->complete(io_req, cqe->res);
-		ptrll_free_finished_dev_req(io_req);
+		ptrll_complete_io_req(userdata, cqe->res);
 	}
 }
 
@@ -1098,6 +1250,31 @@ static void ptrll_close_new_file(struct app_io_req *io_req, int fd)
 	io_uring_prep_close(sqe, fd);
 }
 
+static void ptrll_reply_mknod(struct app_io_req *io_req, int result)
+{
+	if (result < 0)
+		return ptrll_reply_status(io_req, result);
+	fuse_reply_entry(io_req->req, &io_req->call.mknod.entry);
+}
+
+/* Creates a fifo, socket or device node, io_uring can only create regular files */
+static void ptrll_mknod_special(fuse_req_t req, fuse_ino_t parent, const char *name,
+				mode_t mode, dev_t rdev)
+{
+	struct app_io_req *io_req;
+
+	if (!ptrll_is_ring_thread())
+		return lo_oper.mknod(req, parent, name, mode, rdev);
+
+	io_req = ptrll_init_io_req(req);
+	io_req->call.opcode = FUSE_MKNOD;
+	io_req->call.ino = parent;
+	io_req->call.mknod.name = name;
+	io_req->call.mknod.mode = mode;
+	io_req->call.mknod.rdev = rdev;
+	ptrll_queue_to_worker(io_req, ptrll_reply_mknod);
+}
+
 static void ptrll_mknod(fuse_req_t req, fuse_ino_t parent, const char *name,
 			mode_t mode, dev_t rdev)
 {
@@ -1105,7 +1282,7 @@ static void ptrll_mknod(fuse_req_t req, fuse_ino_t parent, const char *name,
 	struct io_uring_sqe *sqe;
 
 	if (!S_ISREG(mode))
-		return lo_oper.mknod(req, parent, name, mode, rdev);
+		return ptrll_mknod_special(req, parent, name, mode, rdev);
 	if (!ptrll_is_ring_thread())
 		return ptrll_assign_to_reactor(req, &(struct dev_handler_args) {
 			.opcode = FUSE_MKNOD, .ino = parent, .name = name,
@@ -1413,6 +1590,36 @@ static void ptrll_fallocate(fuse_req_t req, fuse_ino_t ino, int mode, off_t offs
 	io_uring_prep_fallocate(sqe, fi->fh, mode, offset, length);
 }
 
+static void ptrll_reply_setattr(struct app_io_req *io_req, int result)
+{
+	struct lo_data *lo = lo_data(io_req->req);
+
+	if (result < 0)
+		return ptrll_reply_status(io_req, result);
+	fuse_reply_attr(io_req->req, &io_req->call.setattr.new_attr, lo->timeout);
+}
+
+/* Changes any attributes, for all changes that ptrll_setattr() cannot do on the ring */
+static void ptrll_setattr_any(fuse_req_t req, fuse_ino_t ino, struct stat *attr,
+			      int valid, struct fuse_file_info *fi)
+{
+	struct app_io_req *io_req;
+
+	if (!ptrll_is_ring_thread())
+		return lo_setattr(req, ino, attr, valid, fi);
+
+	io_req = ptrll_init_io_req(req);
+	io_req->call.opcode = FUSE_SETATTR;
+	io_req->call.ino = ino;
+	io_req->call.setattr.attr = *attr;
+	io_req->call.setattr.valid = valid;
+	if (fi) {
+		io_req->call.setattr.has_fi = true;
+		io_req->call.setattr.fi = *fi;
+	}
+	ptrll_queue_to_worker(io_req, ptrll_reply_setattr);
+}
+
 #ifdef HAVE_URING_FTRUNCATE
 static void ptrll_stat_truncated(struct app_io_req *io_req, int result)
 {
@@ -1445,7 +1652,7 @@ static void ptrll_setattr(fuse_req_t req, fuse_ino_t ino, struct stat *attr,
 	struct io_uring_sqe *sqe;
 
 	if (!(valid & FUSE_SET_ATTR_SIZE) || (valid & other))
-		return lo_oper.setattr(req, ino, attr, valid, fi);
+		return ptrll_setattr_any(req, ino, attr, valid, fi);
 
 	if (!ptrll_is_ring_thread())
 		return ptrll_assign_to_reactor(req, &(struct dev_handler_args) {
@@ -1565,6 +1772,291 @@ static void ptrll_flock(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *f
 	ptrll_retry_flock(io_req, 0);
 }
 
+static void ptrll_readlink(fuse_req_t req, fuse_ino_t ino)
+{
+	/* one more than the longest target, to detect a target that is too long */
+	const size_t size = PATH_MAX + 1;
+	struct app_io_req *io_req;
+
+	if (!ptrll_is_ring_thread())
+		return lo_readlink(req, ino);
+
+	io_req = ptrll_init_io_req(req);
+	io_req->payload = ptrll_request_buffer(io_req, size);
+	io_req->call.opcode = FUSE_READLINK;
+	io_req->call.ino = ino;
+	io_req->call.readlink.size = size;
+	ptrll_queue_to_worker(io_req, ptrll_reply_bytes);
+}
+
+/* Common part of readdir and readdirplus, @opcode tells which one */
+static void ptrll_queue_readdir(fuse_req_t req, enum fuse_opcode opcode, fuse_ino_t ino,
+				size_t size, off_t offset, struct fuse_file_info *fi)
+{
+	struct app_io_req *io_req = ptrll_init_io_req(req);
+
+	io_req->payload = ptrll_request_buffer(io_req, size);
+	io_req->call.opcode = opcode;
+	io_req->call.ino = ino;
+	io_req->call.readdir.size = size;
+	io_req->call.readdir.offset = offset;
+	io_req->call.readdir.fi = *fi;
+	ptrll_queue_to_worker(io_req, ptrll_reply_bytes);
+}
+
+static void ptrll_readdir(fuse_req_t req, fuse_ino_t ino, size_t size, off_t offset,
+			  struct fuse_file_info *fi)
+{
+	if (!ptrll_is_ring_thread())
+		return lo_readdir(req, ino, size, offset, fi);
+
+	ptrll_queue_readdir(req, FUSE_READDIR, ino, size, offset, fi);
+}
+
+static void ptrll_readdirplus(fuse_req_t req, fuse_ino_t ino, size_t size, off_t offset,
+			      struct fuse_file_info *fi)
+{
+	if (!ptrll_is_ring_thread())
+		return lo_readdirplus(req, ino, size, offset, fi);
+
+	ptrll_queue_readdir(req, FUSE_READDIRPLUS, ino, size, offset, fi);
+}
+
+static void ptrll_releasedir(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi)
+{
+	struct app_io_req *io_req;
+
+	if (!ptrll_is_ring_thread())
+		return lo_releasedir(req, ino, fi);
+
+	io_req = ptrll_init_io_req(req);
+	io_req->call.opcode = FUSE_RELEASEDIR;
+	io_req->call.releasedir.fi = *fi;
+	ptrll_queue_to_worker(io_req, ptrll_reply_status);
+}
+
+static void ptrll_reply_statfs(struct app_io_req *io_req, int result)
+{
+	if (result < 0)
+		return ptrll_reply_status(io_req, result);
+	fuse_reply_statfs(io_req->req, &io_req->call.statfs.stbuf);
+}
+
+static void ptrll_statfs(fuse_req_t req, fuse_ino_t ino)
+{
+	struct app_io_req *io_req;
+
+	if (!ptrll_is_ring_thread())
+		return lo_statfs(req, ino);
+
+	io_req = ptrll_init_io_req(req);
+	io_req->call.opcode = FUSE_STATFS;
+	io_req->call.ino = ino;
+	ptrll_queue_to_worker(io_req, ptrll_reply_statfs);
+}
+
+static void ptrll_listxattr(fuse_req_t req, fuse_ino_t ino, size_t size)
+{
+	struct app_io_req *io_req;
+
+	if (!ptrll_is_ring_thread())
+		return lo_listxattr(req, ino, size);
+
+	if (!lo_data(req)->xattr)
+		return (void)fuse_reply_err(req, ENOSYS);
+
+	io_req = ptrll_init_io_req(req);
+	if (size) {
+		size_t capacity;
+
+		io_req->payload = ptrll_get_payload_buf(io_req, &capacity);
+		if (size > capacity)
+			size = capacity;
+	}
+	io_req->call.opcode = FUSE_LISTXATTR;
+	io_req->call.ino = ino;
+	io_req->call.listxattr.size = size;
+	ptrll_queue_to_worker(io_req, ptrll_reply_xattr);
+}
+
+static void ptrll_removexattr(fuse_req_t req, fuse_ino_t ino, const char *name)
+{
+	struct app_io_req *io_req;
+
+	if (!ptrll_is_ring_thread())
+		return lo_removexattr(req, ino, name);
+
+	if (!lo_data(req)->xattr)
+		return (void)fuse_reply_err(req, ENOSYS);
+
+	io_req = ptrll_init_io_req(req);
+	io_req->call.opcode = FUSE_REMOVEXATTR;
+	io_req->call.ino = ino;
+	io_req->call.removexattr.name = name;
+	ptrll_queue_to_worker(io_req, ptrll_reply_status);
+}
+
+#ifdef HAVE_COPY_FILE_RANGE
+static void ptrll_reply_copied(struct app_io_req *io_req, int result)
+{
+	if (result < 0)
+		return ptrll_reply_status(io_req, result);
+	fuse_reply_write(io_req->req, io_req->call.copy_file_range.copied);
+}
+
+static void ptrll_copy_file_range(fuse_req_t req, fuse_ino_t ino_in, off_t off_in,
+				  struct fuse_file_info *fi_in, fuse_ino_t ino_out,
+				  off_t off_out, struct fuse_file_info *fi_out,
+				  size_t len, int flags)
+{
+	struct app_io_req *io_req;
+
+	if (!ptrll_is_ring_thread())
+		return lo_copy_file_range(req, ino_in, off_in, fi_in, ino_out, off_out,
+					  fi_out, len, flags);
+
+	io_req = ptrll_init_io_req(req);
+	io_req->call.opcode = FUSE_COPY_FILE_RANGE;
+	io_req->call.copy_file_range.fd_in = fi_in->fh;
+	io_req->call.copy_file_range.off_in = off_in;
+	io_req->call.copy_file_range.fd_out = fi_out->fh;
+	io_req->call.copy_file_range.off_out = off_out;
+	io_req->call.copy_file_range.len = len;
+	io_req->call.copy_file_range.flags = flags;
+	ptrll_queue_to_worker(io_req, ptrll_reply_copied);
+}
+#endif
+
+static void ptrll_reply_lseek(struct app_io_req *io_req, int result)
+{
+	if (result < 0)
+		return ptrll_reply_status(io_req, result);
+	fuse_reply_lseek(io_req->req, io_req->call.lseek.new_off);
+}
+
+static void ptrll_lseek(fuse_req_t req, fuse_ino_t ino, off_t off, int whence,
+			struct fuse_file_info *fi)
+{
+	struct app_io_req *io_req;
+
+	if (!ptrll_is_ring_thread())
+		return lo_lseek(req, ino, off, whence, fi);
+
+	io_req = ptrll_init_io_req(req);
+	io_req->call.opcode = FUSE_LSEEK;
+	io_req->call.lseek.fd = fi->fh;
+	io_req->call.lseek.off = off;
+	io_req->call.lseek.whence = whence;
+	ptrll_queue_to_worker(io_req, ptrll_reply_lseek);
+}
+
+/*
+ * Runs the system call that a handler stored in io_req->call and returns its
+ * result. Called by the worker, which must not reply: a reply takes an SQE
+ * of the ring, and only the ring thread may use the ring.
+ */
+static int ptrll_run_blocking_call(struct app_io_req *io_req)
+{
+	struct blocking_call *call = &io_req->call;
+	fuse_req_t req = io_req->req;
+
+	switch (call->opcode) {
+	case FUSE_SETATTR:
+		return lo_do_setattr(req, call->ino, &call->setattr.attr, call->setattr.valid,
+				     call->setattr.has_fi ? &call->setattr.fi : NULL,
+				     &call->setattr.new_attr);
+	case FUSE_MKNOD:
+		return lo_do_mknod(req, call->ino, call->mknod.name, call->mknod.mode,
+				   call->mknod.rdev, NULL, &call->mknod.entry);
+	case FUSE_READLINK:
+		return lo_do_readlink(req, call->ino, io_req->payload, call->readlink.size);
+	case FUSE_READDIR:
+	case FUSE_READDIRPLUS:
+		return lo_do_readdir(req, call->ino, io_req->payload, call->readdir.size,
+				     call->readdir.offset, &call->readdir.fi,
+				     call->opcode == FUSE_READDIRPLUS);
+	case FUSE_RELEASEDIR:
+		lo_do_releasedir(&call->releasedir.fi);
+		return 0;
+	case FUSE_STATFS:
+		return lo_do_statfs(req, call->ino, &call->statfs.stbuf);
+	case FUSE_LISTXATTR:
+		return lo_do_listxattr(req, call->ino, io_req->payload, call->listxattr.size);
+	case FUSE_REMOVEXATTR:
+		return lo_do_removexattr(req, call->ino, call->removexattr.name);
+#ifdef HAVE_COPY_FILE_RANGE
+	case FUSE_COPY_FILE_RANGE:
+		call->copy_file_range.copied =
+			lo_do_copy_file_range(call->copy_file_range.fd_in,
+					      call->copy_file_range.off_in,
+					      call->copy_file_range.fd_out,
+					      call->copy_file_range.off_out,
+					      call->copy_file_range.len,
+					      call->copy_file_range.flags);
+		return call->copy_file_range.copied < 0 ? call->copy_file_range.copied : 0;
+#endif
+	case FUSE_LSEEK:
+		return lo_do_lseek(call->lseek.fd, call->lseek.off, call->lseek.whence,
+				   &call->lseek.new_off);
+	default:
+		/* Cannot happen: only the handlers above queue a request to the worker. */
+		abort();
+	}
+}
+
+/* The next request for the worker, waits for one. NULL after ptrll_stop_worker(). */
+static struct app_io_req *ptrll_get_queued_io_req(struct blocking_worker *worker)
+{
+	struct app_io_req *io_req;
+
+	pthread_mutex_lock(&worker->lock);
+	while (!worker->stop && STAILQ_EMPTY(&worker->queued))
+		pthread_cond_wait(&worker->wakeup, &worker->lock);
+	io_req = STAILQ_FIRST(&worker->queued);
+	if (io_req)
+		STAILQ_REMOVE_HEAD(&worker->queued, worker_next);
+	pthread_mutex_unlock(&worker->lock);
+	return io_req;
+}
+
+/* Main function of the worker thread, @arg is the reactor thread it works for */
+static void *ptrll_worker_thread(void *arg)
+{
+	struct reactor_thread *thread = arg;
+	struct blocking_worker *worker = &thread->worker;
+	struct app_io_req *io_req = ptrll_get_queued_io_req(worker);
+
+	while (io_req) {
+		io_req->call.result = ptrll_run_blocking_call(io_req);
+
+		pthread_mutex_lock(&worker->lock);
+		STAILQ_INSERT_TAIL(&worker->done, io_req, worker_next);
+		pthread_mutex_unlock(&worker->lock);
+		ptrll_wake_reactor(thread);
+
+		io_req = ptrll_get_queued_io_req(worker);
+	}
+	return NULL;
+}
+
+/* Ends the worker of this ring thread, which has no requests anymore */
+static void ptrll_stop_worker(void)
+{
+	struct blocking_worker *worker = &this_reactor->worker;
+	int ret;
+
+	pthread_mutex_lock(&worker->lock);
+	worker->stop = true;
+	pthread_cond_signal(&worker->wakeup);
+	pthread_mutex_unlock(&worker->lock);
+
+	ret = pthread_join(worker->thread, NULL);
+	if (ret) {
+		fuse_log(FUSE_LOG_ERR, "pthread_join(): %s\n", strerror(ret));
+		abort();
+	}
+}
+
 /*
  * Runs the handler of a /dev/fuse request in the ring thread, with the
  * arguments that the libfuse thread saved in dev_args.
@@ -1660,13 +2152,13 @@ static const struct fuse_lowlevel_ops reactor_ops = {
 #ifdef HAVE_URING_FTRUNCATE
 	.setattr	= ptrll_setattr,
 #else
-	.setattr	= lo_setattr,
+	.setattr	= ptrll_setattr_any,
 #endif
-	.readlink	= lo_readlink,
+	.readlink	= ptrll_readlink,
 	.opendir	= ptrll_opendir,
-	.readdir	= lo_readdir,
-	.readdirplus	= lo_readdirplus,
-	.releasedir	= lo_releasedir,
+	.readdir	= ptrll_readdir,
+	.readdirplus	= ptrll_readdirplus,
+	.releasedir	= ptrll_releasedir,
 	.fsyncdir	= ptrll_fsyncdir,
 	.create		= ptrll_create,
 	.tmpfile	= ptrll_tmpfile,
@@ -1676,17 +2168,17 @@ static const struct fuse_lowlevel_ops reactor_ops = {
 	.fsync		= ptrll_fsync,
 	.read		= ptrll_read,
 	.write		= ptrll_write,
-	.statfs		= lo_statfs,
+	.statfs		= ptrll_statfs,
 	.fallocate	= ptrll_fallocate,
 	.flock		= ptrll_flock,
 	.getxattr	= ptrll_getxattr,
-	.listxattr	= lo_listxattr,
+	.listxattr	= ptrll_listxattr,
 	.setxattr	= ptrll_setxattr,
-	.removexattr	= lo_removexattr,
+	.removexattr	= ptrll_removexattr,
 #ifdef HAVE_COPY_FILE_RANGE
-	.copy_file_range = lo_copy_file_range,
+	.copy_file_range = ptrll_copy_file_range,
 #endif
-	.lseek		= lo_lseek,
+	.lseek		= ptrll_lseek,
 #ifdef HAVE_STATX
 	.statx		= ptrll_statx,
 #endif
@@ -1827,7 +2319,8 @@ static int ptrll_register_queue(unsigned int queue_idx)
 
 /*
  * Serves FUSE requests and their file I/O on the ring until
- * fuse_session_exit() and the file I/O still in flight has completed.
+ * fuse_session_exit() and the file I/O still in flight has completed, on the
+ * ring and in the worker.
  */
 static void ptrll_event_loop(void)
 {
@@ -1848,8 +2341,9 @@ static void ptrll_event_loop(void)
 			reaped++;
 		}
 		io_uring_cq_advance(&this_reactor->ring, reaped);
-		if (this_reactor->dev_reqs_assigned) {
-			this_reactor->dev_reqs_assigned = false;
+		if (this_reactor->dev_eventfd_written) {
+			this_reactor->dev_eventfd_written = false;
+			ptrll_process_worker_done();
 			ptrll_process_dev_requests();
 		}
 		ptrll_submit_queued_ios();
@@ -1938,6 +2432,17 @@ static void *ptrll_thread(void *arg)
 		goto out;
 	}
 
+	/* before the queues are registered, no request can need the worker yet */
+	ret = pthread_create(&this_reactor->worker.thread, NULL, ptrll_worker_thread,
+			     this_reactor);
+	if (ret) {
+		fuse_log(FUSE_LOG_ERR, "pthread_create(): %s\n", strerror(ret));
+		this_reactor->error = -ret;
+		io_uring_queue_exit(&this_reactor->ring);
+		fuse_session_exit(reactor.se);
+		goto out;
+	}
+
 	sqe = ptrll_sqe_get();
 	io_uring_prep_poll_add(sqe, fuse_get_session_exit_fd(reactor.se), POLLIN);
 	io_uring_sqe_set_data(sqe, ptrll_user_data_get(SQE_TEARDOWN, NULL));
@@ -1949,6 +2454,7 @@ static void *ptrll_thread(void *arg)
 		fuse_session_exit(reactor.se);
 	}
 	ptrll_event_loop();
+	ptrll_stop_worker();
 
 	/* commits from the last reaped batch are still in the SQ */
 	io_uring_submit(&this_reactor->ring);
@@ -2115,6 +2621,10 @@ static int ptrll_start(struct fuse_session *se)
 			thread->nr_qids = end - start;
 			pthread_mutex_init(&thread->dev_reqs_lock, NULL);
 			STAILQ_INIT(&thread->dev_reqs);
+			pthread_mutex_init(&thread->worker.lock, NULL);
+			pthread_cond_init(&thread->worker.wakeup, NULL);
+			STAILQ_INIT(&thread->worker.queued);
+			STAILQ_INIT(&thread->worker.done);
 			thread->dev_eventfd = eventfd(0, EFD_CLOEXEC);
 			if (thread->dev_eventfd == -1) {
 				ret = -errno;
