@@ -102,6 +102,16 @@ static int extract_x_options(const char *original, char **regular_opts,
 		size_t buf_len;
 		bool is_x_prefixed_opts;
 
+		/*
+		 * add_mount() runs mount(8) as root, and up to util-linux 2.39.1
+		 * x-mount.mkdir makes it create the mountpoint path.
+		 */
+		if (getuid() != 0 && strncmp(opt, "x-mount.", 8) == 0) {
+			fprintf(stderr, "%s: unsafe option %.*s ignored\n",
+				progname, (int)opt_len, opt);
+			continue;
+		}
+
 		if (strncmp(opt, "x-", MIN(2, opt_len_left)) == 0) {
 			buf_len = x_prefixed_opts_len;
 			is_x_prefixed_opts = true;
