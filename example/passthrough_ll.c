@@ -53,16 +53,19 @@
 #include "passthrough_helpers.h"
 
 /* We are re-using pointers to our `struct lo_inode` and `struct
-   lo_dirp` elements as inodes. This means that we must be able to
-   store uintptr_t values in a fuse_ino_t variable. The following
-   incantation checks this condition at compile time. */
-#if defined(__GNUC__) && (__GNUC__ > 4 || __GNUC__ == 4 && __GNUC_MINOR__ >= 6) && !defined __cplusplus
+ * lo_dirp` elements as inodes. This means that we must be able to
+ * store uintptr_t values in a fuse_ino_t variable. The following
+ * incantation checks this condition at compile time.
+ */
+#if defined(__GNUC__) && (__GNUC__ > 4 || __GNUC__ == 4 && __GNUC_MINOR__ >= 6) && \
+	!defined __cplusplus
 _Static_assert(sizeof(fuse_ino_t) >= sizeof(uintptr_t),
 	       "fuse_ino_t too small to hold uintptr_t values!");
 #else
-struct _uintptr_to_must_hold_fuse_ino_t_dummy_struct \
-	{ unsigned _uintptr_to_must_hold_fuse_ino_t:
-			((sizeof(fuse_ino_t) >= sizeof(uintptr_t)) ? 1 : -1); };
+struct _uintptr_to_must_hold_fuse_ino_t_dummy_struct {
+	unsigned _uintptr_to_must_hold_fuse_ino_t:
+		((sizeof(fuse_ino_t) >= sizeof(uintptr_t)) ? 1 : -1);
+};
 #endif
 
 struct lo_inode {
@@ -168,20 +171,20 @@ static void lo_init(void *userdata,
 	struct lo_data *lo = (struct lo_data *)userdata;
 	bool has_flag;
 
-	/* Always replies inline on the io-uring worker thread */
+	/* Only the owning thread submits replies to its ring. */
 	fuse_set_conn_flag(conn, FUSE_CONN_FLAG_SINGLE_ISSUER);
 
 	if (lo->writeback) {
 		has_flag = fuse_set_feature_flag(conn, FUSE_CAP_WRITEBACK_CACHE);
 		if (lo->debug && has_flag)
 			fuse_log(FUSE_LOG_DEBUG,
-				 "lo_init: activating writeback\n");
+				 "%s: activating writeback\n", __func__);
 	}
 	if (lo->flock && conn->capable & FUSE_CAP_FLOCK_LOCKS) {
 		has_flag = fuse_set_feature_flag(conn, FUSE_CAP_FLOCK_LOCKS);
 		if (lo->debug && has_flag)
 			fuse_log(FUSE_LOG_DEBUG,
-				 "lo_init: activating flock locks\n");
+				 "%s: activating flock locks\n", __func__);
 	}
 
 	/* Disable the receiving and processing of FUSE_INTERRUPT requests */
@@ -190,10 +193,10 @@ static void lo_init(void *userdata,
 
 static void lo_destroy(void *userdata)
 {
-	struct lo_data *lo = (struct lo_data*) userdata;
+	struct lo_data *lo = (struct lo_data *)userdata;
 
 	while (lo->root.next != &lo->root) {
-		struct lo_inode* next = lo->root.next;
+		struct lo_inode *next = lo->root.next;
 		lo->root.next = next->next;
 		close(next->fd);
 		free(next);
@@ -311,7 +314,7 @@ static struct lo_inode *lo_find(struct lo_data *lo, struct stat *st)
 }
 
 
-static struct lo_inode *create_new_inode(int fd, struct fuse_entry_param *e, struct lo_data* lo)
+static struct lo_inode *create_new_inode(int fd, struct fuse_entry_param *e, struct lo_data *lo)
 {
 	struct lo_inode *inode = NULL;
 	struct lo_inode *prev, *next;
@@ -336,7 +339,8 @@ static struct lo_inode *create_new_inode(int fd, struct fuse_entry_param *e, str
 	return inode;
 }
 
-static int fill_entry_param_new_inode(fuse_req_t req, fuse_ino_t parent, int fd, struct fuse_entry_param *e)
+static int fill_entry_param_new_inode(fuse_req_t req, fuse_ino_t parent, int fd,
+				      struct fuse_entry_param *e)
 {
 	int res;
 	int dupfd;
@@ -421,8 +425,8 @@ static void lo_lookup(fuse_req_t req, fuse_ino_t parent, const char *name)
 	int err;
 
 	if (lo_debug(req))
-		fuse_log(FUSE_LOG_DEBUG, "lo_lookup(parent=%" PRIu64 ", name=%s)\n",
-			parent, name);
+		fuse_log(FUSE_LOG_DEBUG, "%s(parent=%" PRIu64 ", name=%s)\n",
+			 __func__, parent, name);
 
 	err = lo_do_lookup(req, parent, name, &e);
 	if (err)
@@ -774,17 +778,17 @@ static void lo_do_readdir(fuse_req_t req, fuse_ino_t ino, size_t size,
 		d->offset = nextoff;
 	}
 
-    err = 0;
+	err = 0;
 error:
-    // If there's an error, we can only signal it if we haven't stored
-    // any entries yet - otherwise we'd end up with wrong lookup
-    // counts for the entries that are already in the buffer. So we
-    // return what we've collected until that point.
-    if (err && rem == size)
-	    fuse_reply_err(req, err);
-    else
-	    fuse_reply_buf(req, buf, size - rem);
-    free(buf);
+	// If there's an error, we can only signal it if we haven't stored
+	// any entries yet - otherwise we'd end up with wrong lookup
+	// counts for the entries that are already in the buffer. So we
+	// return what we've collected until that point.
+	if (err && rem == size)
+		fuse_reply_err(req, err);
+	else
+		fuse_reply_buf(req, buf, size - rem);
+	free(buf);
 }
 
 static void lo_readdir(fuse_req_t req, fuse_ino_t ino, size_t size,
@@ -817,8 +821,8 @@ static void lo_tmpfile(fuse_req_t req, fuse_ino_t parent,
 	int err;
 
 	if (lo_debug(req))
-		fuse_log(FUSE_LOG_DEBUG, "lo_tmpfile(parent=%" PRIu64 ")\n",
-			parent);
+		fuse_log(FUSE_LOG_DEBUG, "%s(parent=%" PRIu64 ")\n",
+			 __func__, parent);
 
 	fd = openat(lo_fd(req, parent), ".",
 		    (fi->flags | O_TMPFILE) & ~O_NOFOLLOW, mode);
@@ -832,8 +836,9 @@ static void lo_tmpfile(fuse_req_t req, fuse_ino_t parent,
 		fi->keep_cache = 1;
 
 	/* parallel_direct_writes feature depends on direct_io features.
-	   To make parallel_direct_writes valid, need set fi->direct_io
-	   in current function. */
+	 * To make parallel_direct_writes valid, need set fi->direct_io
+	 * in current function.
+	 */
 	fi->parallel_direct_writes = 1;
 
 	err = fill_entry_param_new_inode(req, parent, fd, &e);
@@ -853,8 +858,8 @@ static void lo_create(fuse_req_t req, fuse_ino_t parent, const char *name,
 	int err;
 
 	if (lo_debug(req))
-		fuse_log(FUSE_LOG_DEBUG, "lo_create(parent=%" PRIu64 ", name=%s)\n",
-			parent, name);
+		fuse_log(FUSE_LOG_DEBUG, "%s(parent=%" PRIu64 ", name=%s)\n",
+			 __func__, parent, name);
 
 	fd = openat(lo_fd(req, parent), name,
 		    (fi->flags | O_CREAT) & ~O_NOFOLLOW, mode);
@@ -868,8 +873,9 @@ static void lo_create(fuse_req_t req, fuse_ino_t parent, const char *name,
 		fi->keep_cache = 1;
 
 	/* parallel_direct_writes feature depends on direct_io features.
-	   To make parallel_direct_writes valid, need set fi->direct_io
-	   in current function. */
+	 * To make parallel_direct_writes valid, need set fi->direct_io
+	 * in current function.
+	 */
 	fi->parallel_direct_writes = 1;
 
 	err = lo_do_lookup(req, parent, name, &e);
@@ -900,22 +906,24 @@ static void lo_open(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi)
 	struct lo_data *lo = lo_data(req);
 
 	if (lo_debug(req))
-		fuse_log(FUSE_LOG_DEBUG, "lo_open(ino=%" PRIu64 ", flags=%d)\n",
-			ino, fi->flags);
+		fuse_log(FUSE_LOG_DEBUG, "%s(ino=%" PRIu64 ", flags=%d)\n",
+			__func__, ino, fi->flags);
 
 	/* With writeback cache, kernel may send read requests even
-	   when userspace opened write-only */
+	 * when userspace opened write-only
+	 */
 	if (lo->writeback && (fi->flags & O_ACCMODE) == O_WRONLY) {
 		fi->flags &= ~O_ACCMODE;
 		fi->flags |= O_RDWR;
 	}
 
 	/* With writeback cache, O_APPEND is handled by the kernel.
-	   This breaks atomicity (since the file may change in the
-	   underlying filesystem, so that the kernel's idea of the
-	   end of the file isn't accurate anymore). In this example,
-	   we just accept that. A more rigorous filesystem may want
-	   to return an error here */
+	 * This breaks atomicity (since the file may change in the
+	 * underlying filesystem, so that the kernel's idea of the
+	 * end of the file isn't accurate anymore). In this example,
+	 * we just accept that. A more rigorous filesystem may want
+	 * to return an error here
+	 */
 	if (lo->writeback && (fi->flags & O_APPEND))
 		fi->flags &= ~O_APPEND;
 
@@ -930,15 +938,17 @@ static void lo_open(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi)
 	else if (lo->cache == CACHE_ALWAYS)
 		fi->keep_cache = 1;
 
-        /* Enable direct_io when open has flags O_DIRECT to enjoy the feature
-        parallel_direct_writes (i.e., to get a shared lock, not exclusive lock,
-	for writes to the same file in the kernel). */
+	/* Enable direct_io when open has flags O_DIRECT to enjoy the feature
+	 * parallel_direct_writes (i.e., to get a shared lock, not exclusive lock,
+	 * for writes to the same file in the kernel).
+	 */
 	if (fi->flags & O_DIRECT)
 		fi->direct_io = 1;
 
 	/* parallel_direct_writes feature depends on direct_io features.
-	   To make parallel_direct_writes valid, need set fi->direct_io
-	   in current function. */
+	 * To make parallel_direct_writes valid, need set fi->direct_io
+	 * in current function.
+	 */
 	fi->parallel_direct_writes = 1;
 
 	fuse_reply_open(req, fi);
@@ -982,8 +992,8 @@ static void lo_read(fuse_req_t req, fuse_ino_t ino, size_t size,
 	struct fuse_bufvec buf = FUSE_BUFVEC_INIT(size);
 
 	if (lo_debug(req))
-		fuse_log(FUSE_LOG_DEBUG, "lo_read(ino=%" PRIu64 ", size=%zd, "
-			"off=%lu)\n", ino, size, (unsigned long) offset);
+		fuse_log(FUSE_LOG_DEBUG, "%s(ino=%" PRIu64 ", size=%zd, off=%lu)\n",
+			 __func__, ino, size, (unsigned long) offset);
 
 	buf.buf[0].flags = FUSE_BUF_IS_FD | FUSE_BUF_FD_SEEK;
 	buf.buf[0].fd = fi->fh;
@@ -1009,7 +1019,7 @@ static void lo_write_buf(fuse_req_t req, fuse_ino_t ino,
 			ino, out_buf.buf[0].size, (intmax_t) off);
 
 	res = fuse_buf_copy(&out_buf, in_buf, 0);
-	if(res < 0)
+	if (res < 0)
 		fuse_reply_err(req, -res);
 	else
 		fuse_reply_write(req, (size_t) res);
@@ -1063,8 +1073,8 @@ static void lo_getxattr(fuse_req_t req, fuse_ino_t ino, const char *name,
 		goto out;
 
 	if (lo_debug(req)) {
-		fuse_log(FUSE_LOG_DEBUG, "lo_getxattr(ino=%" PRIu64 ", name=%s size=%zd)\n",
-			ino, name, size);
+		fuse_log(FUSE_LOG_DEBUG, "%s(ino=%" PRIu64 ", name=%s size=%zd)\n",
+			 __func__, ino, name, size);
 	}
 
 	sprintf(procname, "/proc/self/fd/%i", inode->fd);
@@ -1113,8 +1123,8 @@ static void lo_listxattr(fuse_req_t req, fuse_ino_t ino, size_t size)
 		goto out;
 
 	if (lo_debug(req)) {
-		fuse_log(FUSE_LOG_DEBUG, "lo_listxattr(ino=%" PRIu64 ", size=%zd)\n",
-			ino, size);
+		fuse_log(FUSE_LOG_DEBUG, "%s(ino=%" PRIu64 ", size=%zd)\n",
+			 __func__, ino, size);
 	}
 
 	sprintf(procname, "/proc/self/fd/%i", inode->fd);
@@ -1163,8 +1173,8 @@ static void lo_setxattr(fuse_req_t req, fuse_ino_t ino, const char *name,
 		goto out;
 
 	if (lo_debug(req)) {
-		fuse_log(FUSE_LOG_DEBUG, "lo_setxattr(ino=%" PRIu64 ", name=%s value=%s size=%zd)\n",
-			ino, name, value, size);
+		fuse_log(FUSE_LOG_DEBUG, "%s(ino=%" PRIu64 ", name=%s value=%s size=%zd)\n",
+			 __func__, ino, name, value, size);
 	}
 
 	sprintf(procname, "/proc/self/fd/%i", inode->fd);
@@ -1188,8 +1198,8 @@ static void lo_removexattr(fuse_req_t req, fuse_ino_t ino, const char *name)
 		goto out;
 
 	if (lo_debug(req)) {
-		fuse_log(FUSE_LOG_DEBUG, "lo_removexattr(ino=%" PRIu64 ", name=%s)\n",
-			ino, name);
+		fuse_log(FUSE_LOG_DEBUG, "%s(ino=%" PRIu64 ", name=%s)\n",
+			 __func__, ino, name);
 	}
 
 	sprintf(procname, "/proc/self/fd/%i", inode->fd);
@@ -1341,7 +1351,7 @@ int main(int argc, char *argv[])
 		goto err_out1;
 	}
 
-	if(opts.mountpoint == NULL) {
+	if (opts.mountpoint == NULL) {
 		printf("usage: %s [options] <mountpoint>\n", argv[0]);
 		printf("       %s --help\n", argv[0]);
 		ret = 1;
@@ -1370,7 +1380,7 @@ int main(int argc, char *argv[])
 
 	} else {
 		lo.source = strdup("/");
-		if(!lo.source) {
+		if (!lo.source) {
 			fuse_log(FUSE_LOG_ERR, "fuse: memory allocation failed\n");
 			exit(1);
 		}
