@@ -40,6 +40,8 @@ service_open_request open /etc/passwd EPERM
 service_open_request open-bdev "$img" ENOTBLK
 # Not ENOTBLK: OPEN_BDEV gets the command line check first
 service_open_request open-bdev /etc/passwd EPERM
+# On the command line, but ".." below it reaches every host path
+service_open_request open "$TEST_MNT" EISDIR
 
 # A path in an option value, as the server's option parser splits it
 journal=$TEST_SRC/journal,img

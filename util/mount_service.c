@@ -848,6 +848,8 @@ static int mount_service_open_path(const struct mount_service *mo,
 	const struct fuse_service_open_command *oc =
 			container_of(p, struct fuse_service_open_command, p);
 	uint32_t request_flags;
+	struct stat stbuf;
+	bool listed;
 	int open_flags;
 	int ret;
 	int fd;
@@ -875,9 +877,9 @@ static int mount_service_open_path(const struct mount_service *mo,
 	 * The file is opened outside the service sandbox, so only hand out
 	 * what the user named or fuse.conf lists.
 	 */
-	if (!arg_in_cmdline(argc, argv, oc->path) &&
-	    !option_value_in_cmdline(argc, argv, oc->path) &&
-	    !service_open_path_listed(mo->subtype, oc->path)) {
+	listed = service_open_path_listed(mo->subtype, oc->path);
+	if (!listed && !arg_in_cmdline(argc, argv, oc->path) &&
+	    !option_value_in_cmdline(argc, argv, oc->path)) {
 		fprintf(stderr, "%s: %s: file must be in command line arguments or in %s\n",
 			mo->msgtag, oc->path, FUSE_CONF);
 		return mount_service_send_file_error(mo, EPERM, oc->path);
@@ -901,6 +903,22 @@ static int mount_service_open_path(const struct mount_service *mo,
 		return mount_service_send_file_error(mo, error, oc->path);
 	}
 	restore_privs();
+
+	/*
+	 * With a directory, such as the mountpoint, the server could open any
+	 * host path through "..". Only fuse.conf can allow that.
+	 */
+	if (!listed) {
+		ret = fstat(fd, &stbuf) ? errno : 0;
+		if (!ret && S_ISDIR(stbuf.st_mode))
+			ret = EISDIR;
+		if (ret) {
+			fprintf(stderr, "%s: %s: %s\n",
+				mo->msgtag, oc->path, strerror(ret));
+			close(fd);
+			return mount_service_send_file_error(mo, ret, oc->path);
+		}
+	}
 
 	if (S_ISBLK(expected_fmt)) {
 		ret = prepare_bdev(mo, oc, fd, request_flags);
