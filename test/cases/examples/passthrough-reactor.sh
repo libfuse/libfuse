@@ -3,10 +3,6 @@
 
 . "$TEST_LIB/common.sh"
 
-if [ "$FUSE_URING_ENABLE" != 1 ]; then
-	_notrun "passthrough_reactor_ll needs io-uring (run-tests.py --io-uring)"
-fi
-
 # FUSE_URING_ZERO_COPY=1 requires kernel support and CAP_SYS_ADMIN.
 options="source=$TEST_SRC,cache=never"
 if [ "$FUSE_URING_ZERO_COPY" = 1 ]; then

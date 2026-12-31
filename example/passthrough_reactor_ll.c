@@ -25,8 +25,9 @@
  * when the completion arrives. A blocking handler stalls every request on
  * the ring until its libc call returns.
  *
- * Needs a kernel with FUSE over io-uring. Without it the file system exits
- * after FUSE_INIT.
+ * libfuse threads receive the requests from /dev/fuse and assign each one to a
+ * reactor thread by its nodeid. On a kernel without FUSE over io-uring these
+ * are all requests.
  *
  * ## Source code ##
  * \include passthrough_reactor_ll.c
@@ -51,8 +52,10 @@
 #include <string.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <unistd.h>
 #include <time.h>
+#include <sys/eventfd.h>
 #include <sys/stat.h>
 
 #include <poll.h>
@@ -71,11 +74,16 @@
 #define GET_SQE_TIMEOUT_MS 1000
 #define IORING_MAX_ENTRIES 32768
 
+/* The session exit fd and dev_eventfd, each thread waits for both on its ring */
+#define EVENTFDS_PER_THREAD 2
+
 /* Bounds the iovec array one merged SQE carries */
 #define PTRLL_MAX_MERGED_IOS 16
 
 /* Splits a 1 MiB direct write into several FUSE writes for -o merge_io */
 #define PTRLL_MAX_WRITE (128 * 1024)
+
+struct dev_request;
 
 struct app_io_req {
 	/* FUSE request awaiting a reply */
@@ -139,6 +147,12 @@ struct app_io_req {
 	struct app_io_req *members[PTRLL_MAX_MERGED_IOS];
 	struct iovec iovs[PTRLL_MAX_MERGED_IOS];
 	unsigned int nr_members;
+
+	/* An SQE or the merge queue holds this request, no reply was sent yet */
+	bool step_pending;
+
+	/* Set for a request from /dev/fuse, NULL for one from a ring entry */
+	struct dev_request *dev_req;
 };
 
 /* One entry of a FUSE queue: the state of its request and the libfuse part */
@@ -147,7 +161,112 @@ struct ptrll_entry {
 	alignas(max_align_t) char fuse_ent[]; /* struct fuse_ring_ent */
 };
 
-enum sqe_type { SQE_FUSE, SQE_UNDERLYING_FS, SQE_TEARDOWN, SQE_FREE };
+/*
+ * Arguments of a handler that a libfuse thread called for a request from
+ * /dev/fuse. The ring thread calls the same handler again with them.
+ */
+struct dev_handler_args {
+	/* Selects the handler, which sets and reads only its own arguments */
+	enum fuse_opcode opcode;
+
+	/* The parent directory for an operation on a name */
+	fuse_ino_t ino;
+
+	/* NULL for a handler without a name or fi argument */
+	const char *name;
+	struct fuse_file_info *fi;
+
+	union {
+		struct {
+			int flags;
+			int mask;
+		} statx;
+		struct {
+			mode_t mode;
+			dev_t rdev;
+		} mknod;
+		struct {
+			mode_t mode;
+		} mkdir;
+		struct {
+			const char *target;
+		} symlink;
+		struct {
+			fuse_ino_t newparent;
+		} link;
+		struct {
+			fuse_ino_t newparent;
+			const char *newname;
+			unsigned int flags;
+		} rename;
+		struct {
+			mode_t mode;
+		} create;
+		struct {
+			mode_t mode;
+		} tmpfile;
+		struct {
+			int datasync;
+		} fsync;
+		struct {
+			size_t size;
+			off_t offset;
+		} read;
+		struct {
+			const char *buf;
+			size_t size;
+			off_t offset;
+		} write;
+		struct {
+			int mode;
+			off_t offset;
+			off_t length;
+		} fallocate;
+		struct {
+			struct stat *attr;
+			int valid;
+		} setattr;
+		struct {
+			size_t size;
+		} getxattr;
+		struct {
+			const char *value;
+			size_t size;
+			int flags;
+		} setxattr;
+		struct {
+			int op;
+		} flock;
+	};
+};
+
+/* A request from /dev/fuse that a libfuse thread assigned to a reactor thread */
+struct dev_request {
+	struct app_io_req dev_io_req;
+
+	/*
+	 * The libfuse thread reuses its buffer for the next request, so
+	 * dev_args points to the copies below.
+	 */
+	struct dev_handler_args dev_args;
+	char dev_name[PATH_MAX];
+	struct stat dev_attr;
+	struct fuse_file_info dev_fi;
+
+	/*
+	 * PTRLL_MAX_WRITE bytes, page aligned for O_DIRECT:
+	 * WRITE, SETXATTR: data from the kernel, copied from the libfuse buffer
+	 * SYMLINK, RENAME: link target or new name, copied from the libfuse buffer
+	 * READ, GETXATTR:  data for the reply, filled by the ring
+	 */
+	char *dev_payload;
+
+	STAILQ_ENTRY(dev_request) dev_next;
+};
+
+STAILQ_HEAD(dev_request_list, dev_request);
+
+enum sqe_type { SQE_FUSE, SQE_UNDERLYING_FS, SQE_TEARDOWN, SQE_DEV_EVENTFD, SQE_FREE };
 
 struct app_user_data {
 	enum sqe_type type;
@@ -168,11 +287,28 @@ struct reactor {
 	struct reactor_thread		*threads;
 	unsigned int			nr_threads;
 
+	/* Threads that pthread_create() started, ptrll_join() joins only these */
+	unsigned int			nr_started;
+
 	/* qids of all threads, grouped by NUMA node */
 	unsigned int			*qids;
 
 	/* size of a struct ptrll_entry with its fuse_ent */
 	size_t				entry_stride;
+
+	/* All dev_requests, allocated at startup: depth * nr_threads */
+	struct dev_request		*dev_reqs;
+	unsigned int			nr_dev_reqs;
+
+	/* One allocation with the dev_payload buffers of all dev_reqs */
+	char				*dev_payloads;
+
+	/* The dev_reqs that hold no request, protected by free_dev_reqs_lock */
+	struct dev_request_list		free_dev_reqs;
+	pthread_mutex_t			free_dev_reqs_lock;
+
+	/* A libfuse thread waits here while free_dev_reqs is empty */
+	pthread_cond_t			dev_req_freed;
 };
 
 struct reactor_thread {
@@ -186,7 +322,23 @@ struct reactor_thread {
 	/* struct ptrll_entry of all queues, entry_stride bytes each */
 	char				*entries;
 
-	/* Reads and writes of one reaped batch, at most one per entry */
+	/* Requests that libfuse threads assigned to this thread, protected by dev_reqs_lock */
+	struct dev_request_list		dev_reqs;
+	pthread_mutex_t			dev_reqs_lock;
+
+	/* libfuse threads write it after adding to dev_reqs, to wake up this thread */
+	int				dev_eventfd;
+
+	/* Buffer for the read of dev_eventfd on the ring, the value is not used */
+	uint64_t			dev_eventfd_count;
+
+	/* dev_eventfd was written, ptrll_event_loop() has to run the dev_reqs */
+	bool				dev_reqs_assigned;
+
+	/* Request that ptrll_dev_req_handler() passes to a handler */
+	struct dev_request		*current_dev_req;
+
+	/* Reads and writes of one reaped batch, at most one per entry and dev_request */
 	struct app_io_req		**pending;
 	unsigned int			nr_pending;
 
@@ -198,8 +350,16 @@ struct reactor_thread {
 	int				error;
 };
 
-static struct reactor reactor;
+static struct reactor reactor = {
+	.free_dev_reqs_lock	= PTHREAD_MUTEX_INITIALIZER,
+	.dev_req_freed		= PTHREAD_COND_INITIALIZER,
+	.free_dev_reqs		= STAILQ_HEAD_INITIALIZER(reactor.free_dev_reqs),
+};
+
+/* Per thread: set by ptrll_thread() for a ring thread, NULL in a libfuse thread */
 static __thread struct reactor_thread *this_reactor;
+
+static void ptrll_dev_req_handler(fuse_req_t req, const struct dev_handler_args *args);
 
 static const struct fuse_opt reactor_opts[] = {
 	{ "io_uring_q_depth=%u", offsetof(struct reactor, depth), 0 },
@@ -263,7 +423,7 @@ static struct app_user_data *ptrll_user_data_get(enum sqe_type type, void *userd
 	struct app_user_data *ud = SLIST_FIRST(&this_reactor->free_user_data);
 
 	if (!ud) {
-		/* Cannot happen: at most two SQEs per entry are in flight. */
+		/* Cannot happen: ptrll_thread() allocates one per possible SQE. */
 		fuse_log(FUSE_LOG_ERR, "passthrough_reactor_ll: no free user data\n");
 		abort();
 	}
@@ -310,18 +470,24 @@ static void ptrll_payload_mem_free(void *app_ctx, unsigned int qid, void *mem,
 	munmap(mem, size);
 }
 
-/* Get the app_io_req of a FUSE request */
+/* Get the app_io_req of a FUSE request. */
 static struct app_io_req *ptrll_init_io_req(fuse_req_t req)
 {
 	struct fuse_ring_ent *ent = fuse_app_uring_get_entry(req);
-	struct ptrll_entry *entry;
+	struct dev_request *dev_req = NULL;
+	struct app_io_req *io_req;
 
-	/* If FUSE_INIT leaves io_uring off, /dev/fuse requests have no entry. */
-	if (!ent)
-		return NULL;
-	entry = (struct ptrll_entry *)((char *)ent - offsetof(struct ptrll_entry, fuse_ent));
-	entry->io_req = (struct app_io_req){ .req = req };
-	return &entry->io_req;
+	if (ent) {
+		struct ptrll_entry *entry = (struct ptrll_entry *)
+			((char *)ent - offsetof(struct ptrll_entry, fuse_ent));
+
+		io_req = &entry->io_req;
+	} else {
+		dev_req = this_reactor->current_dev_req;
+		io_req = &dev_req->dev_io_req;
+	}
+	*io_req = (struct app_io_req){ .req = req, .dev_req = dev_req };
+	return io_req;
 }
 
 static struct io_uring_sqe *ptrll_underlying_fs_sqe(struct app_io_req *io_req,
@@ -330,14 +496,161 @@ static struct io_uring_sqe *ptrll_underlying_fs_sqe(struct app_io_req *io_req,
 	struct io_uring_sqe *sqe = ptrll_sqe_get();
 
 	io_req->complete = complete;
+	io_req->step_pending = true;
 	io_uring_sqe_set_data(sqe, ptrll_user_data_get(SQE_UNDERLYING_FS, io_req));
 	this_reactor->underlying_fs_inflight++;
 	return sqe;
 }
 
 /*
+ * Picks the reactor thread for a /dev/fuse request. All requests of a file go
+ * to one ring, where merge_io can merge them.
+ *
+ * getcpu() could pick the ring as well (core -> queue -> ring, like the kernel
+ * does for FUSE over io_uring), but it returns the core of the libfuse
+ * thread, not the core of the caller.
+ */
+static struct reactor_thread *ptrll_thread_for_nodeid(uint64_t nodeid)
+{
+	/* 2^64 / golden ratio; the low bits of a nodeid are 0, it is a pointer */
+	uint64_t hash = nodeid * 0x9e3779b97f4a7c15ULL;
+	uint32_t high_bits = hash >> 32;
+
+	return &reactor.threads[high_bits % reactor.nr_threads];
+}
+
+/* A free request, waits for a reply if there is none. NULL after fuse_session_exit(). */
+static struct dev_request *ptrll_get_free_dev_req(void)
+{
+	struct dev_request *dev_req = NULL;
+	bool exited;
+
+	pthread_mutex_lock(&reactor.free_dev_reqs_lock);
+	exited = fuse_session_exited(reactor.se);
+	while (!exited && STAILQ_EMPTY(&reactor.free_dev_reqs)) {
+		pthread_cond_wait(&reactor.dev_req_freed, &reactor.free_dev_reqs_lock);
+		exited = fuse_session_exited(reactor.se);
+	}
+	if (!exited) {
+		dev_req = STAILQ_FIRST(&reactor.free_dev_reqs);
+		STAILQ_REMOVE_HEAD(&reactor.free_dev_reqs, dev_next);
+	}
+	pthread_mutex_unlock(&reactor.free_dev_reqs_lock);
+	return dev_req;
+}
+
+/* Lets a reactor thread run the handler for a request that a libfuse thread received */
+static void ptrll_assign_to_reactor(fuse_req_t req, const struct dev_handler_args *args)
+{
+	struct reactor_thread *thread = ptrll_thread_for_nodeid(args->ino);
+	struct dev_request *dev_req = ptrll_get_free_dev_req();
+	size_t len;
+	int ret;
+
+	if (!dev_req) {
+		fuse_reply_err(req, ENOTCONN);
+		return;
+	}
+
+	dev_req->dev_io_req.req = req;
+	dev_req->dev_args = *args;
+	if (args->name) {
+		/* the kernel refuses names of PATH_MAX or more */
+		snprintf(dev_req->dev_name, sizeof(dev_req->dev_name), "%s", args->name);
+		dev_req->dev_args.name = dev_req->dev_name;
+	}
+	if (args->fi) {
+		dev_req->dev_fi = *args->fi;
+		dev_req->dev_args.fi = &dev_req->dev_fi;
+	}
+	switch (args->opcode) {
+	case FUSE_WRITE:
+		if (args->write.buf) {
+			memcpy(dev_req->dev_payload, args->write.buf, args->write.size);
+			dev_req->dev_args.write.buf = dev_req->dev_payload;
+		}
+		break;
+	case FUSE_SETXATTR:
+		memcpy(dev_req->dev_payload, args->setxattr.value, args->setxattr.size);
+		dev_req->dev_args.setxattr.value = dev_req->dev_payload;
+		break;
+	case FUSE_SYMLINK:
+		len = strlen(args->symlink.target) + 1;
+		memcpy(dev_req->dev_payload, args->symlink.target, len);
+		dev_req->dev_args.symlink.target = dev_req->dev_payload;
+		break;
+	case FUSE_RENAME2:
+		len = strlen(args->rename.newname) + 1;
+		memcpy(dev_req->dev_payload, args->rename.newname, len);
+		dev_req->dev_args.rename.newname = dev_req->dev_payload;
+		break;
+	case FUSE_SETATTR:
+		dev_req->dev_attr = *args->setattr.attr;
+		dev_req->dev_args.setattr.attr = &dev_req->dev_attr;
+		break;
+	default:
+		break;
+	}
+
+	pthread_mutex_lock(&thread->dev_reqs_lock);
+	STAILQ_INSERT_TAIL(&thread->dev_reqs, dev_req, dev_next);
+	pthread_mutex_unlock(&thread->dev_reqs_lock);
+
+	ret = eventfd_write(thread->dev_eventfd, 1);
+	if (ret) {
+		/* Cannot happen: the fd is open until ptrll_join(). */
+		fuse_log(FUSE_LOG_ERR, "eventfd_write(): %s\n", strerror(errno));
+		abort();
+	}
+}
+
+/* Gives a /dev/fuse request without a pending step back to the pool */
+static void ptrll_free_finished_dev_req(struct app_io_req *io_req)
+{
+	struct dev_request *dev_req = io_req->dev_req;
+
+	if (!dev_req || io_req->step_pending)
+		return;
+	pthread_mutex_lock(&reactor.free_dev_reqs_lock);
+	STAILQ_INSERT_HEAD(&reactor.free_dev_reqs, dev_req, dev_next);
+	pthread_cond_signal(&reactor.dev_req_freed);
+	pthread_mutex_unlock(&reactor.free_dev_reqs_lock);
+}
+
+/* Runs the handlers of the requests that libfuse threads assigned to this thread */
+static void ptrll_process_dev_requests(void)
+{
+	struct dev_request_list dev_reqs = STAILQ_HEAD_INITIALIZER(dev_reqs);
+
+	pthread_mutex_lock(&this_reactor->dev_reqs_lock);
+	STAILQ_CONCAT(&dev_reqs, &this_reactor->dev_reqs);
+	pthread_mutex_unlock(&this_reactor->dev_reqs_lock);
+
+	while (!STAILQ_EMPTY(&dev_reqs)) {
+		struct dev_request *dev_req = STAILQ_FIRST(&dev_reqs);
+
+		STAILQ_REMOVE_HEAD(&dev_reqs, dev_next);
+		this_reactor->current_dev_req = dev_req;
+		ptrll_dev_req_handler(dev_req->dev_io_req.req, &dev_req->dev_args);
+		this_reactor->current_dev_req = NULL;
+		ptrll_free_finished_dev_req(&dev_req->dev_io_req);
+	}
+}
+
+/* Wakes this thread up when a libfuse thread assigns a request to it */
+static void ptrll_arm_dev_eventfd(void)
+{
+	struct io_uring_sqe *sqe = ptrll_sqe_get();
+
+	io_uring_prep_read(sqe, this_reactor->dev_eventfd, &this_reactor->dev_eventfd_count,
+			   sizeof(this_reactor->dev_eventfd_count), 0);
+	io_uring_sqe_set_data(sqe, ptrll_user_data_get(SQE_DEV_EVENTFD, NULL));
+}
+
+/*
  * Passes one CQE to its owner: libfuse for a FUSE command, the request's
- * complete callback for file I/O, the teardown flag for the exit poll.
+ * complete callback for file I/O, the teardown flag for the exit poll, the
+ * dev_reqs_assigned flag for the eventfd.
  */
 static void ptrll_process_cqe(struct io_uring_cqe *cqe)
 {
@@ -351,11 +664,16 @@ static void ptrll_process_cqe(struct io_uring_cqe *cqe)
 		fuse_app_uring_process_cqe(userdata, cqe);
 	} else if (type == SQE_TEARDOWN) {
 		this_reactor->teardown = true;
+	} else if (type == SQE_DEV_EVENTFD) {
+		ptrll_arm_dev_eventfd();
+		this_reactor->dev_reqs_assigned = true;
 	} else {
 		struct app_io_req *io_req = userdata;
 
 		this_reactor->underlying_fs_inflight--;
+		io_req->step_pending = false;
 		io_req->complete(io_req, cqe->res);
+		ptrll_free_finished_dev_req(io_req);
 	}
 }
 
@@ -381,12 +699,17 @@ static void ptrll_reply_written(struct app_io_req *io_req, int result)
 }
 
 /* The payload buffer of a request, and its size in @capacity */
-static char *ptrll_get_payload_buf(fuse_req_t req, size_t *capacity)
+static char *ptrll_get_payload_buf(struct app_io_req *io_req, size_t *capacity)
 {
 	char *payload;
 	int ret;
 
-	ret = fuse_req_get_payload(req, &payload, capacity, NULL);
+	if (io_req->dev_req) {
+		*capacity = PTRLL_MAX_WRITE;
+		return io_req->dev_req->dev_payload;
+	}
+
+	ret = fuse_req_get_payload(io_req->req, &payload, capacity, NULL);
 	if (ret) {
 		fuse_log(FUSE_LOG_ERR, "fuse_req_get_payload(): %s\n", strerror(-ret));
 		abort();
@@ -394,10 +717,10 @@ static char *ptrll_get_payload_buf(fuse_req_t req, size_t *capacity)
 	return payload;
 }
 
-static char *ptrll_request_buffer(fuse_req_t req, size_t size)
+static char *ptrll_request_buffer(struct app_io_req *io_req, size_t size)
 {
 	size_t capacity;
-	char *payload = ptrll_get_payload_buf(req, &capacity);
+	char *payload = ptrll_get_payload_buf(io_req, &capacity);
 
 	if (size > capacity) {
 		fuse_log(FUSE_LOG_ERR,
@@ -421,33 +744,45 @@ static void ptrll_queue_for_merge(struct app_io_req *io_req, int fd, size_t size
 		if (lo->debug)
 			fuse_log(FUSE_LOG_DEBUG, "zero_copy %s index=%d\n",
 				 io_req->write ? "write" : "read", index);
-	} else {
-		io_req->payload = ptrll_request_buffer(io_req->req, size);
+	} else if (!io_req->write) {
+		io_req->payload = ptrll_request_buffer(io_req, size);
 	}
+	io_req->step_pending = true;
 	this_reactor->pending[this_reactor->nr_pending++] = io_req;
+}
+
+/* Tells a handler if it can use the ring, or has to assign the request to a ring thread. */
+static bool ptrll_is_ring_thread(void)
+{
+	return this_reactor != NULL;
 }
 
 static void ptrll_read(fuse_req_t req, fuse_ino_t ino, size_t size,
 		       off_t offset, struct fuse_file_info *fi)
 {
-	struct app_io_req *io_req = ptrll_init_io_req(req);
+	struct app_io_req *io_req;
 
-	if (!io_req)
-		return lo_oper.read(req, ino, size, offset, fi);
+	if (!ptrll_is_ring_thread())
+		return ptrll_assign_to_reactor(req, &(struct dev_handler_args) {
+			.opcode = FUSE_READ, .ino = ino, .fi = fi,
+			.read = { .size = size, .offset = offset } });
+
+	io_req = ptrll_init_io_req(req);
 	ptrll_queue_for_merge(io_req, fi->fh, size, offset);
 }
 
 static void ptrll_write(fuse_req_t req, fuse_ino_t ino, const char *buf,
 			size_t size, off_t offset, struct fuse_file_info *fi)
 {
-	struct app_io_req *io_req = ptrll_init_io_req(req);
+	struct app_io_req *io_req;
 
-	if (!io_req) {
-		struct fuse_bufvec input = FUSE_BUFVEC_INIT(size);
+	if (!ptrll_is_ring_thread())
+		return ptrll_assign_to_reactor(req, &(struct dev_handler_args) {
+			.opcode = FUSE_WRITE, .ino = ino, .fi = fi,
+			.write = { .buf = buf, .size = size, .offset = offset } });
 
-		input.buf[0].mem = (void *)buf;
-		return lo_oper.write_buf(req, ino, &input, offset, fi);
-	}
+	io_req = ptrll_init_io_req(req);
+	io_req->payload = (char *)buf;
 	io_req->write = true;
 	io_req->append = fi->flags & O_APPEND;
 	ptrll_queue_for_merge(io_req, fi->fh, size, offset);
@@ -475,6 +810,12 @@ static void ptrll_merged_complete(struct app_io_req *leader, int result)
 			ptrll_reply_written(member, member_bytes);
 		else
 			ptrll_reply_bytes(member, member_bytes);
+
+		/* ptrll_process_cqe() frees the leader, this loop still reads it */
+		if (member != leader) {
+			member->step_pending = false;
+			ptrll_free_finished_dev_req(member);
+		}
 	}
 }
 
@@ -644,10 +985,13 @@ static void ptrll_stat_fd(struct app_io_req *io_req, void (*complete)(struct app
 
 static void ptrll_getattr(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi)
 {
-	struct app_io_req *io_req = ptrll_init_io_req(req);
+	struct app_io_req *io_req;
 
-	if (!io_req)
-		return lo_oper.getattr(req, ino, fi);
+	if (!ptrll_is_ring_thread())
+		return ptrll_assign_to_reactor(req, &(struct dev_handler_args) {
+			.opcode = FUSE_GETATTR, .ino = ino, .fi = fi });
+
+	io_req = ptrll_init_io_req(req);
 	io_req->fd = fi ? (int)fi->fh : lo_fd(req, ino);
 	ptrll_stat_fd(io_req, ptrll_reply_attr);
 }
@@ -665,13 +1009,16 @@ static void ptrll_reply_statx(struct app_io_req *io_req, int result)
 static void ptrll_statx(fuse_req_t req, fuse_ino_t ino, int flags, int mask,
 			struct fuse_file_info *fi)
 {
-	struct app_io_req *io_req = ptrll_init_io_req(req);
+	struct app_io_req *io_req;
 	struct io_uring_sqe *sqe;
 	int fd;
 
-	if (!io_req)
-		return lo_oper.statx(req, ino, flags, mask, fi);
+	if (!ptrll_is_ring_thread())
+		return ptrll_assign_to_reactor(req, &(struct dev_handler_args) {
+			.opcode = FUSE_STATX, .ino = ino, .fi = fi,
+			.statx = { .flags = flags, .mask = mask } });
 
+	io_req = ptrll_init_io_req(req);
 	fd = fi ? (int)fi->fh : lo_fd(req, ino);
 	sqe = ptrll_underlying_fs_sqe(io_req, ptrll_reply_statx);
 	io_uring_prep_statx(sqe, fd, "", flags | AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW,
@@ -729,10 +1076,13 @@ static void ptrll_lookup_entry(struct app_io_req *io_req, int result)
 
 static void ptrll_lookup(fuse_req_t req, fuse_ino_t parent, const char *name)
 {
-	struct app_io_req *io_req = ptrll_init_io_req(req);
+	struct app_io_req *io_req;
 
-	if (!io_req)
-		return lo_oper.lookup(req, parent, name);
+	if (!ptrll_is_ring_thread())
+		return ptrll_assign_to_reactor(req, &(struct dev_handler_args) {
+			.opcode = FUSE_LOOKUP, .ino = parent, .name = name });
+
+	io_req = ptrll_init_io_req(req);
 	io_req->parent_fd = lo_fd(req, parent);
 	io_req->name = name;
 	ptrll_lookup_entry(io_req, 0);
@@ -751,11 +1101,17 @@ static void ptrll_close_new_file(struct app_io_req *io_req, int fd)
 static void ptrll_mknod(fuse_req_t req, fuse_ino_t parent, const char *name,
 			mode_t mode, dev_t rdev)
 {
-	struct app_io_req *io_req = S_ISREG(mode) ? ptrll_init_io_req(req) : NULL;
+	struct app_io_req *io_req;
 	struct io_uring_sqe *sqe;
 
-	if (!io_req)
+	if (!S_ISREG(mode))
 		return lo_oper.mknod(req, parent, name, mode, rdev);
+	if (!ptrll_is_ring_thread())
+		return ptrll_assign_to_reactor(req, &(struct dev_handler_args) {
+			.opcode = FUSE_MKNOD, .ino = parent, .name = name,
+			.mknod = { .mode = mode, .rdev = rdev } });
+
+	io_req = ptrll_init_io_req(req);
 	io_req->parent_fd = lo_fd(req, parent);
 	io_req->name = name;
 	sqe = ptrll_underlying_fs_sqe(io_req, ptrll_close_new_file);
@@ -765,11 +1121,15 @@ static void ptrll_mknod(fuse_req_t req, fuse_ino_t parent, const char *name,
 static void ptrll_mkdir(fuse_req_t req, fuse_ino_t parent, const char *name,
 			mode_t mode)
 {
-	struct app_io_req *io_req = ptrll_init_io_req(req);
+	struct app_io_req *io_req;
 	struct io_uring_sqe *sqe;
 
-	if (!io_req)
-		return lo_oper.mkdir(req, parent, name, mode);
+	if (!ptrll_is_ring_thread())
+		return ptrll_assign_to_reactor(req, &(struct dev_handler_args) {
+			.opcode = FUSE_MKDIR, .ino = parent, .name = name,
+			.mkdir = { .mode = mode } });
+
+	io_req = ptrll_init_io_req(req);
 	io_req->parent_fd = lo_fd(req, parent);
 	io_req->name = name;
 	sqe = ptrll_underlying_fs_sqe(io_req, ptrll_lookup_entry);
@@ -779,11 +1139,15 @@ static void ptrll_mkdir(fuse_req_t req, fuse_ino_t parent, const char *name,
 static void ptrll_symlink(fuse_req_t req, const char *target,
 			  fuse_ino_t parent, const char *name)
 {
-	struct app_io_req *io_req = ptrll_init_io_req(req);
+	struct app_io_req *io_req;
 	struct io_uring_sqe *sqe;
 
-	if (!io_req)
-		return lo_oper.symlink(req, target, parent, name);
+	if (!ptrll_is_ring_thread())
+		return ptrll_assign_to_reactor(req, &(struct dev_handler_args) {
+			.opcode = FUSE_SYMLINK, .ino = parent, .name = name,
+			.symlink = { .target = target } });
+
+	io_req = ptrll_init_io_req(req);
 	io_req->parent_fd = lo_fd(req, parent);
 	io_req->name = name;
 	sqe = ptrll_underlying_fs_sqe(io_req, ptrll_lookup_entry);
@@ -793,12 +1157,16 @@ static void ptrll_symlink(fuse_req_t req, const char *target,
 static void ptrll_link(fuse_req_t req, fuse_ino_t ino, fuse_ino_t parent,
 		       const char *name)
 {
-	struct app_io_req *io_req = ptrll_init_io_req(req);
+	struct app_io_req *io_req;
 	struct io_uring_sqe *sqe;
 	int fd;
 
-	if (!io_req)
-		return lo_oper.link(req, ino, parent, name);
+	if (!ptrll_is_ring_thread())
+		return ptrll_assign_to_reactor(req, &(struct dev_handler_args) {
+			.opcode = FUSE_LINK, .ino = ino, .name = name,
+			.link = { .newparent = parent } });
+
+	io_req = ptrll_init_io_req(req);
 	fd = lo_fd(req, ino);
 	sprintf(io_req->procname, "/proc/self/fd/%d", fd);
 	io_req->parent_fd = lo_fd(req, parent);
@@ -811,12 +1179,17 @@ static void ptrll_link(fuse_req_t req, fuse_ino_t ino, fuse_ino_t parent,
 static void ptrll_rename(fuse_req_t req, fuse_ino_t parent, const char *name,
 			 fuse_ino_t newparent, const char *newname, unsigned int flags)
 {
-	struct app_io_req *io_req = ptrll_init_io_req(req);
+	struct app_io_req *io_req;
 	struct io_uring_sqe *sqe;
 	int old_fd, new_fd;
 
-	if (!io_req)
-		return lo_oper.rename(req, parent, name, newparent, newname, flags);
+	if (!ptrll_is_ring_thread())
+		return ptrll_assign_to_reactor(req, &(struct dev_handler_args) {
+			.opcode = FUSE_RENAME2, .ino = parent, .name = name,
+			.rename = { .newparent = newparent, .newname = newname,
+				    .flags = flags } });
+
+	io_req = ptrll_init_io_req(req);
 	old_fd = lo_fd(req, parent);
 	new_fd = lo_fd(req, newparent);
 	sqe = ptrll_underlying_fs_sqe(io_req, ptrll_reply_status);
@@ -825,12 +1198,15 @@ static void ptrll_rename(fuse_req_t req, fuse_ino_t parent, const char *name,
 
 static void ptrll_unlink(fuse_req_t req, fuse_ino_t parent, const char *name)
 {
-	struct app_io_req *io_req = ptrll_init_io_req(req);
+	struct app_io_req *io_req;
 	struct io_uring_sqe *sqe;
 	int fd;
 
-	if (!io_req)
-		return lo_oper.unlink(req, parent, name);
+	if (!ptrll_is_ring_thread())
+		return ptrll_assign_to_reactor(req, &(struct dev_handler_args) {
+			.opcode = FUSE_UNLINK, .ino = parent, .name = name });
+
+	io_req = ptrll_init_io_req(req);
 	fd = lo_fd(req, parent);
 	sqe = ptrll_underlying_fs_sqe(io_req, ptrll_reply_status);
 	io_uring_prep_unlinkat(sqe, fd, name, 0);
@@ -838,12 +1214,15 @@ static void ptrll_unlink(fuse_req_t req, fuse_ino_t parent, const char *name)
 
 static void ptrll_rmdir(fuse_req_t req, fuse_ino_t parent, const char *name)
 {
-	struct app_io_req *io_req = ptrll_init_io_req(req);
+	struct app_io_req *io_req;
 	struct io_uring_sqe *sqe;
 	int fd;
 
-	if (!io_req)
-		return lo_oper.rmdir(req, parent, name);
+	if (!ptrll_is_ring_thread())
+		return ptrll_assign_to_reactor(req, &(struct dev_handler_args) {
+			.opcode = FUSE_RMDIR, .ino = parent, .name = name });
+
+	io_req = ptrll_init_io_req(req);
 	fd = lo_fd(req, parent);
 	sqe = ptrll_underlying_fs_sqe(io_req, ptrll_reply_status);
 	io_uring_prep_unlinkat(sqe, fd, name, AT_REMOVEDIR);
@@ -875,13 +1254,16 @@ static void ptrll_reply_open(struct app_io_req *io_req, int fd)
 
 static void ptrll_open(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi)
 {
-	struct app_io_req *io_req = ptrll_init_io_req(req);
+	struct app_io_req *io_req;
 	struct lo_data *lo = lo_data(req);
 	struct io_uring_sqe *sqe;
 	int fd;
 
-	if (!io_req)
-		return lo_oper.open(req, ino, fi);
+	if (!ptrll_is_ring_thread())
+		return ptrll_assign_to_reactor(req, &(struct dev_handler_args) {
+			.opcode = FUSE_OPEN, .ino = ino, .fi = fi });
+
+	io_req = ptrll_init_io_req(req);
 	fd = lo_fd(req, ino);
 	sprintf(io_req->procname, "/proc/self/fd/%d", fd);
 	io_req->fi = *fi;
@@ -907,20 +1289,28 @@ static void ptrll_create_file(struct app_io_req *io_req, fuse_ino_t parent, cons
 static void ptrll_create(fuse_req_t req, fuse_ino_t parent, const char *name,
 			 mode_t mode, struct fuse_file_info *fi)
 {
-	struct app_io_req *io_req = ptrll_init_io_req(req);
+	struct app_io_req *io_req;
 
-	if (!io_req)
-		return lo_oper.create(req, parent, name, mode, fi);
+	if (!ptrll_is_ring_thread())
+		return ptrll_assign_to_reactor(req, &(struct dev_handler_args) {
+			.opcode = FUSE_CREATE, .ino = parent, .name = name, .fi = fi,
+			.create = { .mode = mode } });
+
+	io_req = ptrll_init_io_req(req);
 	ptrll_create_file(io_req, parent, name, mode, fi, O_CREAT);
 }
 
 static void ptrll_tmpfile(fuse_req_t req, fuse_ino_t parent, mode_t mode,
 			  struct fuse_file_info *fi)
 {
-	struct app_io_req *io_req = ptrll_init_io_req(req);
+	struct app_io_req *io_req;
 
-	if (!io_req)
-		return lo_oper.tmpfile(req, parent, mode, fi);
+	if (!ptrll_is_ring_thread())
+		return ptrll_assign_to_reactor(req, &(struct dev_handler_args) {
+			.opcode = FUSE_TMPFILE, .ino = parent, .fi = fi,
+			.tmpfile = { .mode = mode } });
+
+	io_req = ptrll_init_io_req(req);
 	ptrll_create_file(io_req, parent, ".", mode, fi, O_TMPFILE);
 }
 
@@ -933,12 +1323,15 @@ static void ptrll_reply_opendir(struct app_io_req *io_req, int fd)
 
 static void ptrll_opendir(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi)
 {
-	struct app_io_req *io_req = ptrll_init_io_req(req);
+	struct app_io_req *io_req;
 	struct io_uring_sqe *sqe;
 	int fd;
 
-	if (!io_req)
-		return lo_oper.opendir(req, ino, fi);
+	if (!ptrll_is_ring_thread())
+		return ptrll_assign_to_reactor(req, &(struct dev_handler_args) {
+			.opcode = FUSE_OPENDIR, .ino = ino, .fi = fi });
+
+	io_req = ptrll_init_io_req(req);
 	fd = lo_fd(req, ino);
 	io_req->fi = *fi;
 	sqe = ptrll_underlying_fs_sqe(io_req, ptrll_reply_opendir);
@@ -947,11 +1340,14 @@ static void ptrll_opendir(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info 
 
 static void ptrll_release(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi)
 {
-	struct app_io_req *io_req = ptrll_init_io_req(req);
+	struct app_io_req *io_req;
 	struct io_uring_sqe *sqe;
 
-	if (!io_req)
-		return lo_oper.release(req, ino, fi);
+	if (!ptrll_is_ring_thread())
+		return ptrll_assign_to_reactor(req, &(struct dev_handler_args) {
+			.opcode = FUSE_RELEASE, .ino = ino, .fi = fi });
+
+	io_req = ptrll_init_io_req(req);
 	sqe = ptrll_underlying_fs_sqe(io_req, ptrll_reply_status);
 	io_uring_prep_close(sqe, fi->fh);
 }
@@ -961,11 +1357,11 @@ static void ptrll_flush(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *f
 	struct lo_data *lo = lo_data(req);
 	struct app_io_req *io_req;
 	struct io_uring_sqe *sqe;
-	bool on_ring = fuse_req_is_uring(req);
 	int fd;
 
-	if (!on_ring)
-		return lo_oper.flush(req, ino, fi);
+	if (!ptrll_is_ring_thread())
+		return ptrll_assign_to_reactor(req, &(struct dev_handler_args) {
+			.opcode = FUSE_FLUSH, .ino = ino, .fi = fi });
 	pthread_mutex_lock(&lo->mutex);
 	fd = dup(fi->fh);
 	pthread_mutex_unlock(&lo->mutex);
@@ -979,11 +1375,15 @@ static void ptrll_flush(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *f
 static void ptrll_fsync(fuse_req_t req, fuse_ino_t ino, int datasync,
 			struct fuse_file_info *fi)
 {
-	struct app_io_req *io_req = ptrll_init_io_req(req);
+	struct app_io_req *io_req;
 	struct io_uring_sqe *sqe;
 
-	if (!io_req)
-		return lo_oper.fsync(req, ino, datasync, fi);
+	if (!ptrll_is_ring_thread())
+		return ptrll_assign_to_reactor(req, &(struct dev_handler_args) {
+			.opcode = FUSE_FSYNC, .ino = ino, .fi = fi,
+			.fsync = { .datasync = datasync } });
+
+	io_req = ptrll_init_io_req(req);
 	sqe = ptrll_underlying_fs_sqe(io_req, ptrll_reply_status);
 	io_uring_prep_fsync(sqe, fi->fh, datasync ? IORING_FSYNC_DATASYNC : 0);
 }
@@ -1000,11 +1400,15 @@ static void ptrll_fsyncdir(fuse_req_t req, fuse_ino_t ino, int datasync,
 static void ptrll_fallocate(fuse_req_t req, fuse_ino_t ino, int mode, off_t offset,
 			    off_t length, struct fuse_file_info *fi)
 {
-	struct app_io_req *io_req = ptrll_init_io_req(req);
+	struct app_io_req *io_req;
 	struct io_uring_sqe *sqe;
 
-	if (!io_req)
-		return lo_oper.fallocate(req, ino, mode, offset, length, fi);
+	if (!ptrll_is_ring_thread())
+		return ptrll_assign_to_reactor(req, &(struct dev_handler_args) {
+			.opcode = FUSE_FALLOCATE, .ino = ino, .fi = fi,
+			.fallocate = { .mode = mode, .offset = offset, .length = length } });
+
+	io_req = ptrll_init_io_req(req);
 	sqe = ptrll_underlying_fs_sqe(io_req, ptrll_reply_status);
 	io_uring_prep_fallocate(sqe, fi->fh, mode, offset, length);
 }
@@ -1040,11 +1444,15 @@ static void ptrll_setattr(fuse_req_t req, fuse_ino_t ino, struct stat *attr,
 	struct app_io_req *io_req;
 	struct io_uring_sqe *sqe;
 
-	io_req = (valid & FUSE_SET_ATTR_SIZE) && !(valid & other) ?
-		 ptrll_init_io_req(req) : NULL;
-	if (!io_req)
+	if (!(valid & FUSE_SET_ATTR_SIZE) || (valid & other))
 		return lo_oper.setattr(req, ino, attr, valid, fi);
 
+	if (!ptrll_is_ring_thread())
+		return ptrll_assign_to_reactor(req, &(struct dev_handler_args) {
+			.opcode = FUSE_SETATTR, .ino = ino, .fi = fi,
+			.setattr = { .attr = attr, .valid = valid } });
+
+	io_req = ptrll_init_io_req(req);
 	io_req->length = attr->st_size;
 	if (fi)
 		return ptrll_truncate_file(io_req, fi->fh);
@@ -1073,16 +1481,19 @@ static void ptrll_getxattr(fuse_req_t req, fuse_ino_t ino, const char *name, siz
 	if (!lo->xattr)
 		return (void)fuse_reply_err(req, ENOSYS);
 
+	if (!ptrll_is_ring_thread())
+		return ptrll_assign_to_reactor(req, &(struct dev_handler_args) {
+			.opcode = FUSE_GETXATTR, .ino = ino, .name = name,
+			.getxattr = { .size = size } });
+
 	io_req = ptrll_init_io_req(req);
-	if (!io_req)
-		return lo_oper.getxattr(req, ino, name, size);
 
 	fd = lo_fd(req, ino);
 	sprintf(io_req->procname, "/proc/self/fd/%d", fd);
 	if (size) {
 		size_t capacity;
 
-		io_req->payload = ptrll_get_payload_buf(req, &capacity);
+		io_req->payload = ptrll_get_payload_buf(io_req, &capacity);
 		if (size > capacity)
 			size = capacity;
 	}
@@ -1101,9 +1512,12 @@ static void ptrll_setxattr(fuse_req_t req, fuse_ino_t ino, const char *name,
 	if (!lo->xattr)
 		return (void)fuse_reply_err(req, ENOSYS);
 
+	if (!ptrll_is_ring_thread())
+		return ptrll_assign_to_reactor(req, &(struct dev_handler_args) {
+			.opcode = FUSE_SETXATTR, .ino = ino, .name = name,
+			.setxattr = { .value = value, .size = size, .flags = flags } });
+
 	io_req = ptrll_init_io_req(req);
-	if (!io_req)
-		return lo_oper.setxattr(req, ino, name, value, size, flags);
 
 	fd = lo_fd(req, ino);
 	sprintf(io_req->procname, "/proc/self/fd/%d", fd);
@@ -1138,13 +1552,89 @@ static void ptrll_retry_flock(struct app_io_req *io_req, int result)
 static void ptrll_flock(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi,
 			int op)
 {
-	struct app_io_req *io_req = ptrll_init_io_req(req);
+	struct app_io_req *io_req;
 
-	if (!io_req)
-		return lo_oper.flock(req, ino, fi, op);
+	if (!ptrll_is_ring_thread())
+		return ptrll_assign_to_reactor(req, &(struct dev_handler_args) {
+			.opcode = FUSE_SETLK, .ino = ino, .fi = fi,
+			.flock = { .op = op } });
+
+	io_req = ptrll_init_io_req(req);
 	io_req->fd = fi->fh;
 	io_req->lock_op = op;
 	ptrll_retry_flock(io_req, 0);
+}
+
+/*
+ * Runs the handler of a /dev/fuse request in the ring thread, with the
+ * arguments that the libfuse thread saved in dev_args.
+ */
+static void ptrll_dev_req_handler(fuse_req_t req, const struct dev_handler_args *args)
+{
+	switch (args->opcode) {
+	case FUSE_GETATTR:
+		return ptrll_getattr(req, args->ino, args->fi);
+#ifdef HAVE_STATX
+	case FUSE_STATX:
+		return ptrll_statx(req, args->ino, args->statx.flags, args->statx.mask,
+				   args->fi);
+#endif
+	case FUSE_LOOKUP:
+		return ptrll_lookup(req, args->ino, args->name);
+	case FUSE_MKNOD:
+		return ptrll_mknod(req, args->ino, args->name, args->mknod.mode,
+				   args->mknod.rdev);
+	case FUSE_MKDIR:
+		return ptrll_mkdir(req, args->ino, args->name, args->mkdir.mode);
+	case FUSE_SYMLINK:
+		return ptrll_symlink(req, args->symlink.target, args->ino, args->name);
+	case FUSE_LINK:
+		return ptrll_link(req, args->ino, args->link.newparent, args->name);
+	case FUSE_RENAME2:
+		return ptrll_rename(req, args->ino, args->name, args->rename.newparent,
+				    args->rename.newname, args->rename.flags);
+	case FUSE_UNLINK:
+		return ptrll_unlink(req, args->ino, args->name);
+	case FUSE_RMDIR:
+		return ptrll_rmdir(req, args->ino, args->name);
+	case FUSE_OPEN:
+		return ptrll_open(req, args->ino, args->fi);
+	case FUSE_CREATE:
+		return ptrll_create(req, args->ino, args->name, args->create.mode, args->fi);
+	case FUSE_TMPFILE:
+		return ptrll_tmpfile(req, args->ino, args->tmpfile.mode, args->fi);
+	case FUSE_OPENDIR:
+		return ptrll_opendir(req, args->ino, args->fi);
+	case FUSE_RELEASE:
+		return ptrll_release(req, args->ino, args->fi);
+	case FUSE_FLUSH:
+		return ptrll_flush(req, args->ino, args->fi);
+	case FUSE_FSYNC:
+		return ptrll_fsync(req, args->ino, args->fsync.datasync, args->fi);
+	case FUSE_READ:
+		return ptrll_read(req, args->ino, args->read.size, args->read.offset, args->fi);
+	case FUSE_WRITE:
+		return ptrll_write(req, args->ino, args->write.buf, args->write.size,
+				   args->write.offset, args->fi);
+	case FUSE_FALLOCATE:
+		return ptrll_fallocate(req, args->ino, args->fallocate.mode,
+				       args->fallocate.offset, args->fallocate.length, args->fi);
+#ifdef HAVE_URING_FTRUNCATE
+	case FUSE_SETATTR:
+		return ptrll_setattr(req, args->ino, args->setattr.attr, args->setattr.valid,
+				     args->fi);
+#endif
+	case FUSE_GETXATTR:
+		return ptrll_getxattr(req, args->ino, args->name, args->getxattr.size);
+	case FUSE_SETXATTR:
+		return ptrll_setxattr(req, args->ino, args->name, args->setxattr.value,
+				      args->setxattr.size, args->setxattr.flags);
+	case FUSE_SETLK:
+		return ptrll_flock(req, args->ino, args->fi, args->flock.op);
+	default:
+		/* Cannot happen: only the handlers above assign a request. */
+		abort();
+	}
 }
 
 static void ptrll_init(void *userdata, struct fuse_conn_info *conn)
@@ -1245,6 +1735,12 @@ static struct fuse_session *ptrll_session_new(struct fuse_args *args, struct lo_
 		fuse_session_destroy(se);
 		return NULL;
 	}
+
+	/*
+	 * With synchronous FUSE_INIT the mount might wait for a request that
+	 * needs a reactor thread, but these start after the mount.
+	 */
+	fuse_session_set_sync_init(se, false);
 	reactor.nr_queues = fuse_app_uring_get_nr_queues(se);
 	reactor.ring_flags = fuse_app_uring_get_ring_flags(se);
 	return se;
@@ -1299,6 +1795,8 @@ static int ptrll_register_queue(unsigned int queue_idx)
 		if (ret == -EAGAIN)
 			nanosleep(&pause, NULL);
 	} while (ret == -EAGAIN);
+	if (ret == -ENODEV)
+		return ret;
 	if (ret) {
 		fuse_log(FUSE_LOG_ERR, "fuse_app_uring_prepare_queue(%u): %s\n",
 			 qid, strerror(-ret));
@@ -1350,6 +1848,10 @@ static void ptrll_event_loop(void)
 			reaped++;
 		}
 		io_uring_cq_advance(&this_reactor->ring, reaped);
+		if (this_reactor->dev_reqs_assigned) {
+			this_reactor->dev_reqs_assigned = false;
+			ptrll_process_dev_requests();
+		}
 		ptrll_submit_queued_ios();
 	}
 }
@@ -1375,6 +1877,10 @@ static int ptrll_register_files_and_buffers(unsigned int entries)
 
 	for (unsigned int queue_idx = 0; queue_idx < this_reactor->nr_qids; queue_idx++) {
 		ret = ptrll_register_queue(queue_idx);
+
+		/* no FUSE over io_uring, all requests arrive on /dev/fuse */
+		if (ret == -ENODEV)
+			return 0;
 		if (ret)
 			return ret;
 	}
@@ -1384,6 +1890,8 @@ static int ptrll_register_files_and_buffers(unsigned int entries)
 static void *ptrll_thread(void *arg)
 {
 	unsigned int entries;
+	unsigned int nr_pending;
+	unsigned int nr_user_data;
 	struct io_uring_params params = {
 		.flags = reactor.ring_flags | IORING_SETUP_SINGLE_ISSUER |
 			 IORING_SETUP_DEFER_TASKRUN,
@@ -1400,16 +1908,22 @@ static void *ptrll_thread(void *arg)
 		goto out;
 	}
 
+	/* the hash can pick this thread for all /dev/fuse requests */
+	nr_pending = entries + reactor.nr_dev_reqs;
+
+	/* a ring entry or dev_request waits for one CQE at a time */
+	nr_user_data = entries + reactor.nr_dev_reqs + EVENTFDS_PER_THREAD;
+
 	this_reactor->entries = calloc(entries, reactor.entry_stride);
-	this_reactor->pending = calloc(entries, sizeof(*this_reactor->pending));
-	this_reactor->user_data = calloc(entries + 1, sizeof(*this_reactor->user_data));
+	this_reactor->pending = calloc(nr_pending, sizeof(*this_reactor->pending));
+	this_reactor->user_data = calloc(nr_user_data, sizeof(*this_reactor->user_data));
 	if (!this_reactor->entries || !this_reactor->pending || !this_reactor->user_data) {
 		this_reactor->error = -ENOMEM;
 		fuse_session_exit(reactor.se);
 		goto out;
 	}
 	SLIST_INIT(&this_reactor->free_user_data);
-	for (unsigned int idx = 0; idx < entries + 1; idx++) {
+	for (unsigned int idx = 0; idx < nr_user_data; idx++) {
 		this_reactor->user_data[idx].type = SQE_FREE;
 		SLIST_INSERT_HEAD(&this_reactor->free_user_data, &this_reactor->user_data[idx],
 				  next);
@@ -1427,6 +1941,7 @@ static void *ptrll_thread(void *arg)
 	sqe = ptrll_sqe_get();
 	io_uring_prep_poll_add(sqe, fuse_get_session_exit_fd(reactor.se), POLLIN);
 	io_uring_sqe_set_data(sqe, ptrll_user_data_get(SQE_TEARDOWN, NULL));
+	ptrll_arm_dev_eventfd();
 
 	ret = ptrll_register_files_and_buffers(entries);
 	if (ret) {
@@ -1440,7 +1955,7 @@ static void *ptrll_thread(void *arg)
 	io_uring_queue_exit(&this_reactor->ring);
 
 	/* Ring exit cancels idle fetches; their -ENOTCONN goes to the unmapped CQ ring */
-	for (unsigned int idx = 0; idx < entries + 1; idx++) {
+	for (unsigned int idx = 0; idx < nr_user_data; idx++) {
 		struct app_user_data *ud = &this_reactor->user_data[idx];
 
 		if (ud->type != SQE_FUSE)
@@ -1451,6 +1966,10 @@ static void *ptrll_thread(void *arg)
 	if (this_reactor->pools && this_reactor->pools != MAP_FAILED)
 		munmap(this_reactor->pools, this_reactor->pools_size);
 out:
+	/* a libfuse thread might wait for a dev_request that no reactor thread frees anymore */
+	pthread_mutex_lock(&reactor.free_dev_reqs_lock);
+	pthread_cond_broadcast(&reactor.dev_req_freed);
+	pthread_mutex_unlock(&reactor.free_dev_reqs_lock);
 	free(this_reactor->pending);
 	free(this_reactor->user_data);
 	return NULL;
@@ -1493,7 +2012,7 @@ static int ptrll_join(void)
 	int ret;
 
 	fuse_session_exit(reactor.se);
-	for (unsigned int thread_idx = 0; thread_idx < reactor.nr_threads; thread_idx++) {
+	for (unsigned int thread_idx = 0; thread_idx < reactor.nr_started; thread_idx++) {
 		struct reactor_thread *thread = &reactor.threads[thread_idx];
 
 		ret = pthread_join(thread->thread, NULL);
@@ -1504,8 +2023,39 @@ static int ptrll_join(void)
 		if (!error)
 			error = thread->error;
 	}
+	for (unsigned int thread_idx = 0; thread_idx < reactor.nr_threads; thread_idx++) {
+		struct reactor_thread *thread = &reactor.threads[thread_idx];
+		struct dev_request *dev_req;
+
+		/* assigned after the thread ended, only a reply frees the fuse_req_t */
+		STAILQ_FOREACH(dev_req, &thread->dev_reqs, dev_next)
+			fuse_reply_err(dev_req->dev_io_req.req, ENOTCONN);
+		close(thread->dev_eventfd);
+	}
+	free(reactor.dev_reqs);
+	free(reactor.dev_payloads);
 	free(reactor.qids);
 	return error;
+}
+
+/* Allocates all dev_requests and their payload buffers, and fills free_dev_reqs */
+static int ptrll_alloc_dev_requests(void)
+{
+	size_t payloads_size = (size_t)reactor.nr_dev_reqs * PTRLL_MAX_WRITE;
+
+	reactor.dev_reqs = calloc(reactor.nr_dev_reqs, sizeof(*reactor.dev_reqs));
+	reactor.dev_payloads = aligned_alloc(getpagesize(), payloads_size);
+	if (!reactor.dev_reqs || !reactor.dev_payloads)
+		return -ENOMEM;
+
+	for (unsigned int idx = 0; idx < reactor.nr_dev_reqs; idx++) {
+		struct dev_request *dev_req = &reactor.dev_reqs[idx];
+
+		dev_req->dev_io_req.dev_req = dev_req;
+		dev_req->dev_payload = reactor.dev_payloads + (size_t)idx * PTRLL_MAX_WRITE;
+		STAILQ_INSERT_TAIL(&reactor.free_dev_reqs, dev_req, dev_next);
+	}
+	return 0;
 }
 
 static int ptrll_start(struct fuse_session *se)
@@ -1514,7 +2064,6 @@ static int ptrll_start(struct fuse_session *se)
 	unsigned int nr_queues = reactor.nr_queues;
 	unsigned int *nodes = NULL;
 	cpu_set_t runnable;
-	unsigned int nr_planned = 0;
 	unsigned int nr_assigned = 0;
 	int ret;
 
@@ -1558,16 +2107,29 @@ static int ptrll_start(struct fuse_session *se)
 		nr_node_threads = reactor.threads_per_node < nr_node_qids ?
 				  reactor.threads_per_node : nr_node_qids;
 		for (unsigned int group = 0; group < nr_node_threads; group++) {
-			struct reactor_thread *thread = &reactor.threads[nr_planned++];
+			struct reactor_thread *thread = &reactor.threads[reactor.nr_threads];
 			unsigned int start = nr_node_qids * group / nr_node_threads;
 			unsigned int end = nr_node_qids * (group + 1) / nr_node_threads;
 
 			thread->qids = &reactor.qids[node_start + start];
 			thread->nr_qids = end - start;
+			pthread_mutex_init(&thread->dev_reqs_lock, NULL);
+			STAILQ_INIT(&thread->dev_reqs);
+			thread->dev_eventfd = eventfd(0, EFD_CLOEXEC);
+			if (thread->dev_eventfd == -1) {
+				ret = -errno;
+				fuse_log(FUSE_LOG_ERR, "eventfd(): %s\n", strerror(-ret));
+				goto out;
+			}
+			reactor.nr_threads++;
 		}
 	}
+	reactor.nr_dev_reqs = reactor.depth * reactor.nr_threads;
+	ret = ptrll_alloc_dev_requests();
+	if (ret)
+		goto out;
 
-	for (unsigned int thread_idx = 0; thread_idx < nr_planned; thread_idx++) {
+	for (unsigned int thread_idx = 0; thread_idx < reactor.nr_threads; thread_idx++) {
 		struct reactor_thread *thread = &reactor.threads[thread_idx];
 		unsigned int node = nodes[thread->qids[0]];
 		pthread_attr_t attr;
@@ -1591,7 +2153,7 @@ static int ptrll_start(struct fuse_session *se)
 			ret = -ret;
 			goto out;
 		}
-		reactor.nr_threads++;
+		reactor.nr_started++;
 	}
 
 out:
@@ -1629,6 +2191,9 @@ int main(int argc, char *argv[])
 	else if (fuse_daemonize_early_is_active())
 		fuse_daemonize_early_fail(ret);
 	if (started) {
+		/* lo_loop() returns the signal number after SIGTERM, which is no error */
+		if (ret > 0)
+			ret = 0;
 		reactor_error = ptrll_join();
 		if (reactor_error)
 			ret = reactor_error;
