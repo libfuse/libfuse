@@ -84,6 +84,10 @@ enum {
 };
 
 struct lo_data {
+	struct fuse_args args;
+	struct fuse_cmdline_opts opts;
+	struct fuse_session *se;
+	bool signal_handlers_installed;
 	pthread_mutex_t mutex;
 	int debug;
 	int writeback;
@@ -374,6 +378,21 @@ static int fill_entry_param_new_inode(fuse_req_t req, fuse_ino_t parent, int fd,
 
 }
 
+static int lo_lookup_inode(struct lo_data *lo, int fd, struct fuse_entry_param *entry)
+{
+	struct lo_inode *inode = lo_find(lo, &entry->attr);
+
+	if (inode) {
+		close(fd);
+	} else {
+		inode = create_new_inode(fd, entry, lo);
+		if (!inode)
+			return -ENOMEM;
+	}
+	entry->ino = (uintptr_t)inode;
+	return 0;
+}
+
 static int lo_do_lookup(fuse_req_t req, fuse_ino_t parent, const char *name,
 			 struct fuse_entry_param *e)
 {
@@ -381,7 +400,6 @@ static int lo_do_lookup(fuse_req_t req, fuse_ino_t parent, const char *name,
 	int res;
 	int saverr;
 	struct lo_data *lo = lo_data(req);
-	struct lo_inode *inode;
 
 	memset(e, 0, sizeof(*e));
 	e->attr_timeout = lo->timeout;
@@ -395,16 +413,9 @@ static int lo_do_lookup(fuse_req_t req, fuse_ino_t parent, const char *name,
 	if (res == -1)
 		goto out_err;
 
-	inode = lo_find(lo_data(req), &e->attr);
-	if (inode) {
-		close(newfd);
-		newfd = -1;
-	} else {
-		inode = create_new_inode(newfd, e, lo);
-		if (!inode)
-			goto out_err;
-	}
-	e->ino = (uintptr_t) inode;
+	saverr = -lo_lookup_inode(lo, newfd, e);
+	if (saverr)
+		goto close_fd;
 
 	if (lo_debug(req))
 		fuse_log(FUSE_LOG_DEBUG, "  %lli/%s -> %lli\n",
@@ -414,6 +425,7 @@ static int lo_do_lookup(fuse_req_t req, fuse_ino_t parent, const char *name,
 
 out_err:
 	saverr = errno;
+close_fd:
 	if (newfd != -1)
 		close(newfd);
 	return saverr;
@@ -648,20 +660,15 @@ static struct lo_dirp *lo_dirp(struct fuse_file_info *fi)
 	return (struct lo_dirp *) (uintptr_t) fi->fh;
 }
 
-static void lo_opendir(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi)
+static void lo_open_dir(fuse_req_t req, int fd, struct fuse_file_info *fi)
 {
 	int error = ENOMEM;
 	struct lo_data *lo = lo_data(req);
 	struct lo_dirp *d;
-	int fd = -1;
 
 	d = calloc(1, sizeof(struct lo_dirp));
 	if (d == NULL)
 		goto out_err;
-
-	fd = openat(lo_fd(req, ino), ".", O_RDONLY);
-	if (fd == -1)
-		goto out_errno;
 
 	d->dp = fdopendir(fd);
 	if (d->dp == NULL)
@@ -681,12 +688,20 @@ static void lo_opendir(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi
 out_errno:
 	error = errno;
 out_err:
-	if (d) {
-		if (fd != -1)
-			close(fd);
-		free(d);
-	}
+	close(fd);
+	free(d);
 	fuse_reply_err(req, error);
+}
+
+static void lo_opendir(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi)
+{
+	int dir = lo_fd(req, ino);
+	int fd = openat(dir, ".", O_RDONLY);
+
+	if (fd < 0)
+		fuse_reply_err(req, errno);
+	else
+		lo_open_dir(req, fd, fi);
 }
 
 static int is_dot_or_dotdot(const char *name)
@@ -899,16 +914,8 @@ static void lo_fsyncdir(fuse_req_t req, fuse_ino_t ino, int datasync,
 	fuse_reply_err(req, res == -1 ? errno : 0);
 }
 
-static void lo_open(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi)
+static void lo_open_flags(struct lo_data *lo, struct fuse_file_info *fi)
 {
-	int fd;
-	char buf[64];
-	struct lo_data *lo = lo_data(req);
-
-	if (lo_debug(req))
-		fuse_log(FUSE_LOG_DEBUG, "%s(ino=%" PRIu64 ", flags=%d)\n",
-			__func__, ino, fi->flags);
-
 	/* With writeback cache, kernel may send read requests even
 	 * when userspace opened write-only
 	 */
@@ -926,7 +933,19 @@ static void lo_open(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi)
 	 */
 	if (lo->writeback && (fi->flags & O_APPEND))
 		fi->flags &= ~O_APPEND;
+}
 
+static void lo_open(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi)
+{
+	int fd;
+	char buf[64];
+	struct lo_data *lo = lo_data(req);
+
+	if (lo_debug(req))
+		fuse_log(FUSE_LOG_DEBUG, "%s(ino=%" PRIu64 ", flags=%d)\n",
+			__func__, ino, fi->flags);
+
+	lo_open_flags(lo, fi);
 	sprintf(buf, "/proc/self/fd/%i", lo_fd(req, ino));
 	fd = open(buf, fi->flags & ~O_NOFOLLOW);
 	if (fd == -1)
@@ -1318,143 +1337,175 @@ static const struct fuse_lowlevel_ops lo_oper = {
 #endif
 };
 
-int main(int argc, char *argv[])
+static int lo_setup(struct lo_data *lo)
 {
-	struct fuse_args args = FUSE_ARGS_INIT(argc, argv);
-	struct fuse_session *se;
-	struct fuse_cmdline_opts opts;
-	struct lo_data lo = { .debug = 0,
-	                      .writeback = 0 };
-	int ret = -1;
+	struct fuse_cmdline_opts *opts = &lo->opts;
+	const char *program = lo->args.argv[0];
+	int ret;
 
 	/* Don't mask creation mode, kernel already did that */
 	umask(0);
 
-	pthread_mutex_init(&lo.mutex, NULL);
-	lo.root.next = lo.root.prev = &lo.root;
-	lo.root.fd = -1;
-	lo.cache = CACHE_NORMAL;
+	pthread_mutex_init(&lo->mutex, NULL);
+	lo->root.next = lo->root.prev = &lo->root;
+	lo->root.fd = -1;
+	lo->cache = CACHE_NORMAL;
 
-	if (fuse_parse_cmdline(&args, &opts) != 0)
+	ret = fuse_parse_cmdline(&lo->args, opts);
+	if (ret)
 		return 1;
-	if (opts.show_help) {
-		printf("usage: %s [options] <mountpoint>\n\n", argv[0]);
+	if (opts->show_help) {
+		printf("usage: %s [options] <mountpoint>\n\n", program);
 		fuse_cmdline_help();
 		fuse_lowlevel_help();
 		passthrough_ll_help();
-		ret = 0;
-		goto err_out1;
-	} else if (opts.show_version) {
-		printf("FUSE library version %s\n", fuse_pkgversion());
+		return 0;
+	} else if (opts->show_version) {
+		const char *version = fuse_pkgversion();
+
+		printf("FUSE library version %s\n", version);
 		fuse_lowlevel_version();
-		ret = 0;
-		goto err_out1;
+		return 0;
 	}
 
-	if (opts.mountpoint == NULL) {
-		printf("usage: %s [options] <mountpoint>\n", argv[0]);
-		printf("       %s --help\n", argv[0]);
-		ret = 1;
-		goto err_out1;
+	if (opts->mountpoint == NULL) {
+		printf("usage: %s [options] <mountpoint>\n", program);
+		printf("       %s --help\n", program);
+		return 1;
 	}
 
-	if (fuse_opt_parse(&args, &lo, lo_opts, NULL)== -1)
+	ret = fuse_opt_parse(&lo->args, lo, lo_opts, NULL);
+	if (ret == -1)
 		return 1;
 
-	lo.debug = opts.debug;
-	lo.root.refcount = 2;
-	if (lo.source) {
+	lo->debug = opts->debug;
+	lo->root.refcount = 2;
+	if (lo->source) {
 		struct stat stat;
 		int res;
 
-		res = lstat(lo.source, &stat);
+		res = lstat(lo->source, &stat);
 		if (res == -1) {
 			fuse_log(FUSE_LOG_ERR, "failed to stat source (\"%s\"): %m\n",
-				 lo.source);
-			exit(1);
+				 lo->source);
+			return 1;
 		}
 		if (!S_ISDIR(stat.st_mode)) {
 			fuse_log(FUSE_LOG_ERR, "source is not a directory\n");
-			exit(1);
+			return 1;
 		}
 
 	} else {
-		lo.source = strdup("/");
-		if (!lo.source) {
+		lo->source = strdup("/");
+		if (!lo->source) {
 			fuse_log(FUSE_LOG_ERR, "fuse: memory allocation failed\n");
-			exit(1);
+			return 1;
 		}
 	}
-	if (!lo.timeout_set) {
-		switch (lo.cache) {
+	if (!lo->timeout_set) {
+		switch (lo->cache) {
 		case CACHE_NEVER:
-			lo.timeout = 0.0;
+			lo->timeout = 0.0;
 			break;
 
 		case CACHE_NORMAL:
-			lo.timeout = 1.0;
+			lo->timeout = 1.0;
 			break;
 
 		case CACHE_ALWAYS:
-			lo.timeout = 86400.0;
+			lo->timeout = 86400.0;
 			break;
 		}
-	} else if (lo.timeout < 0) {
+	} else if (lo->timeout < 0) {
 		fuse_log(FUSE_LOG_ERR, "timeout is negative (%lf)\n",
-			 lo.timeout);
-		exit(1);
+			 lo->timeout);
+		return 1;
 	}
 
-	lo.root.fd = open(lo.source, O_PATH);
-	if (lo.root.fd == -1) {
+	lo->root.fd = open(lo->source, O_PATH);
+	if (lo->root.fd == -1) {
 		fuse_log(FUSE_LOG_ERR, "open(\"%s\", O_PATH): %m\n",
-			 lo.source);
-		exit(1);
+			 lo->source);
+		return 1;
 	}
+	return 0;
+}
 
-	se = fuse_session_new(&args, &lo_oper, sizeof(lo_oper), &lo);
-	if (se == NULL)
-	    goto err_out1;
+static int lo_mount(struct lo_data *lo)
+{
+	int ret;
 
-	if (fuse_set_signal_handlers(se) != 0)
-	    goto err_out2;
+	if (!lo->se)
+		return -1;
+	ret = fuse_set_signal_handlers(lo->se);
+	if (ret)
+		return ret;
+	lo->signal_handlers_installed = true;
 
-	if (fuse_daemonize_early_start(opts.foreground ?
-				       FUSE_DAEMONIZE_NO_BACKGROUND : 0) != 0)
-		goto err_out3;
+	ret = fuse_daemonize_early_start(lo->opts.foreground ?
+					 FUSE_DAEMONIZE_NO_BACKGROUND : 0);
+	if (ret)
+		return ret;
 
-	if (fuse_session_mount(se, opts.mountpoint) != 0)
-	    goto err_out3;
+	return fuse_session_mount(lo->se, lo->opts.mountpoint);
+}
+
+static int lo_loop(struct lo_data *lo)
+{
+	struct fuse_session *se = lo->se;
+	struct fuse_cmdline_opts *opts = &lo->opts;
+	int ret;
 
 	fuse_daemonize_early_success();
 
 	/* Block until ctrl+c or fusermount -u */
-	if (opts.singlethread)
+	if (opts->singlethread)
 		ret = fuse_session_loop(se);
 	else {
 		struct fuse_loop_config *loop_config = fuse_loop_cfg_create();
 		if (loop_config == NULL)
 			ret = -ENOMEM;
 		else {
-			fuse_loop_cfg_set_clone_fd(loop_config, opts.clone_fd);
-			fuse_loop_cfg_set_max_threads(loop_config, opts.max_threads);
+			fuse_loop_cfg_set_clone_fd(loop_config, opts->clone_fd);
+			fuse_loop_cfg_set_max_threads(loop_config, opts->max_threads);
 			ret = fuse_session_loop_mt(se, loop_config);
 			fuse_loop_cfg_destroy(loop_config);
 		}
 	}
+	return ret;
+}
 
-	fuse_session_unmount(se);
-err_out3:
-	fuse_remove_signal_handlers(se);
-err_out2:
-	fuse_session_destroy(se);
-err_out1:
-	free(opts.mountpoint);
-	fuse_opt_free_args(&args);
+static void lo_cleanup(struct lo_data *lo)
+{
+	if (lo->signal_handlers_installed)
+		fuse_remove_signal_handlers(lo->se);
+	if (lo->se)
+		fuse_session_destroy(lo->se);
+	free(lo->opts.mountpoint);
+	fuse_opt_free_args(&lo->args);
 
-	if (lo.root.fd >= 0)
-		close(lo.root.fd);
+	if (lo->root.fd >= 0)
+		close(lo->root.fd);
+	free(lo->source);
+}
 
-	free(lo.source);
+int main(int argc, char *argv[])
+{
+	struct lo_data lo = { .args = FUSE_ARGS_INIT(argc, argv) };
+	int ret;
+
+	ret = lo_setup(&lo);
+	if (ret || lo.opts.show_help || lo.opts.show_version)
+		goto out;
+
+	lo.se = fuse_session_new(&lo.args, &lo_oper, sizeof(lo_oper), &lo);
+	ret = lo_mount(&lo);
+	if (ret)
+		goto out;
+
+	ret = lo_loop(&lo);
+	fuse_session_unmount(lo.se);
+out:
+	lo_cleanup(&lo);
 	return ret ? 1 : 0;
 }
