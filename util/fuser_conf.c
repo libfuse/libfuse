@@ -381,6 +381,37 @@ void restore_privs(void)
 	}
 }
 
+/*
+ * Tells if a mount helper may pass @opt on to the kernel. allow_other also
+ * needs user_allow_other for a normal user, which the caller has to check.
+ *
+ * @len length of @opt, which may be followed by ',' and more options
+ */
+bool is_fuse_kernel_opt(const char *opt, size_t len)
+{
+	static const char * const kernel_opts[] = {
+		"default_permissions",
+		"allow_other",
+		"max_read=",
+		"blksize=",
+		NULL
+	};
+	int opt_idx;
+
+	for (opt_idx = 0; kernel_opts[opt_idx] != NULL; opt_idx++) {
+		const char *name = kernel_opts[opt_idx];
+		size_t name_len = strlen(name);
+		bool takes_value = name[name_len - 1] == '=';
+
+		if (strncmp(opt, name, name_len) != 0)
+			continue;
+		if (takes_value || len == name_len)
+			return true;
+	}
+
+	return false;
+}
+
 int check_nonroot_mount_count(const char *progname)
 {
 	if (mount_max == -1)

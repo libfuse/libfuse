@@ -898,10 +898,7 @@ static int process_generic_option(const char *opt, unsigned int len,
 		return 0;
 	}
 
-	if (opt_eq(opt, len, "default_permissions") ||
-	    opt_eq(opt, len, "allow_other") ||
-	    begins_with(opt, "max_read=") ||
-	    begins_with(opt, "blksize=")) {
+	if (is_fuse_kernel_opt(opt, len)) {
 		memcpy(*dest, opt, len);
 		*dest += len;
 		**dest = ',';

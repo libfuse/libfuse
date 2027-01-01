@@ -1087,9 +1087,7 @@ static bool nonroot_mntopt_allowed(const char *opt)
 	if (!strcmp(opt, "allow_other"))
 		return user_allow_other;
 
-	return !strcmp(opt, "default_permissions") ||
-	       !strncmp(opt, "max_read=", strlen("max_read=")) ||
-	       !strncmp(opt, "blksize=", strlen("blksize="));
+	return is_fuse_kernel_opt(opt, strlen(opt));
 }
 
 static int mount_service_handle_mntopts_cmd(struct mount_service *mo,

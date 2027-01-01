@@ -9,6 +9,7 @@
 #define FUSER_CONF_H_
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <sys/vfs.h>
 #include <sys/stat.h>
 
@@ -45,6 +46,8 @@ bool service_open_path_listed(const char *subtype, const char *path);
 
 void drop_privs(void);
 void restore_privs(void);
+
+bool is_fuse_kernel_opt(const char *opt, size_t len);
 
 int check_nonroot_mount_count(const char *progname);
 
