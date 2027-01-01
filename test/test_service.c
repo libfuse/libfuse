@@ -19,6 +19,7 @@
  *   test_service mount-long-options <mountpoint>
  *   test_service caps
  *   test_service exit-early
+ *   test_service bye <code>
  */
 
 #define FUSE_USE_VERSION FUSE_MAKE_VERSION(3, 19)
@@ -328,6 +329,7 @@ int main(int argc, char *argv[])
 		fprintf(stderr, "       %s mount-options <mountpoint> <options>\n",
 			argv[0]);
 		fprintf(stderr, "       %s caps|exit-early\n", argv[0]);
+		fprintf(stderr, "       %s bye <code>\n", argv[0]);
 		return 1;
 	}
 	mode = argv[1];
@@ -382,6 +384,18 @@ int main(int argc, char *argv[])
 	} else if (!strcmp(mode, "open-bdev-size") && arg) {
 		if (request_printed(service, arg, true, 4096))
 			goto out;
+	} else if (!strcmp(mode, "bye") && arg) {
+		/* Without a mount, goodbye status 0 must not report success */
+		char *end = NULL;
+		long code = strtol(arg, &end, 10);
+
+		if (end == arg || *end || code < 0 || code > 255) {
+			fprintf(stderr, "%s: invalid bye code '%s'\n",
+				argv[0], arg);
+			goto out;
+		}
+		ret = (int)code;
+		goto out;
 	} else {
 		fprintf(stderr, "%s: unknown case %s\n", argv[0], mode);
 		goto out;

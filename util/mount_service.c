@@ -2043,6 +2043,8 @@ int mount_service_main(int argc, char *argv[])
 
 	ret = EXIT_SUCCESS;
 out:
+	if (ret != MOUNT_SERVICE_FALLBACK_NEEDED)
+		ret = mo.mounted ? EXIT_SUCCESS : EXIT_FAILURE;
 	mount_service_destroy(&mo);
 	return ret;
 }
