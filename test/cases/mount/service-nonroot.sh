@@ -3,7 +3,8 @@
 #
 # fuservicemount3 installed setuid and run by an unprivileged user mounts only
 # on a directory that user can write, opens only files that user can open,
-# refuses a bind mount, and never offers fuseblk.
+# refuses a bind mount and the mount options that fusermount3 refuses, and never
+# offers fuseblk.
 
 _fuse_no_mount_needed=1
 . "$TEST_LIB/common.sh"
@@ -58,6 +59,16 @@ if [ "$(cat /proc/sys/kernel/dmesg_restrict)" = 1 ]; then
 	service_mount /dev/kmsg "$TEST_MNT" open /dev/kmsg
 	_assert_eq "$(service_result request)" EPERM "open /dev/kmsg as $user"
 fi
+
+service_mount "$service_subtype" "$TEST_MNT" mount-options "$TEST_MNT" \
+	default_permissions,max_read=4096
+_assert_eq "$(service_result mount)" 0 "mount options as $user"
+umount "$TEST_MNT"
+for opt in context=system_u:object_r:etc_t:s0 user_id=0 allow_other=; do
+	service_mount "$service_subtype" "$TEST_MNT" mount-options \
+		"$TEST_MNT" "max_read=4096,$opt"
+	_assert_eq "$(service_result mount)" EPERM "option $opt as $user"
+done
 
 # allow_other depends on user_allow_other in the system fuse.conf
 service_mount "$service_subtype" "$TEST_MNT" caps

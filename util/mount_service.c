@@ -1063,6 +1063,17 @@ static int mount_service_handle_source_cmd(struct mount_service *mo,
 	return mount_service_send_reply(mo, 0);
 }
 
+/* The fuse server must not get more from a user than fusermount3 does */
+static bool nonroot_mntopt_allowed(const char *opt)
+{
+	if (!strcmp(opt, "allow_other"))
+		return user_allow_other;
+
+	return !strcmp(opt, "default_permissions") ||
+	       !strncmp(opt, "max_read=", strlen("max_read=")) ||
+	       !strncmp(opt, "blksize=", strlen("blksize="));
+}
+
 static int mount_service_handle_mntopts_cmd(struct mount_service *mo,
 					    const struct fuse_service_packet *p,
 					    size_t psz)
@@ -1102,13 +1113,17 @@ static int mount_service_handle_mntopts_cmd(struct mount_service *mo,
 	}
 
 	/* strtok_r mutates tokstr aka oc->value */
-	if (getuid() != 0 && !user_allow_other) {
+	if (getuid() != 0) {
 		while ((tok = strtok_r(tokstr, ",", &savetok)) != NULL) {
-			if (!strcmp(tok, "allow_other") ||
-			    !strcmp(tok, "allow_root")) {
-				fprintf(stderr,
+			if (!nonroot_mntopt_allowed(tok)) {
+				if (!strcmp(tok, "allow_other"))
+					fprintf(stderr,
 	"%s: option %s only allowed if 'user_allow_other' is set in %s\n",
-					mo->msgtag, tok, FUSE_CONF);
+						mo->msgtag, tok, FUSE_CONF);
+				else
+					fprintf(stderr,
+						"%s: option %s is privileged\n",
+						mo->msgtag, tok);
 				free(mntopts);
 				return mount_service_send_reply(mo, EPERM);
 			}

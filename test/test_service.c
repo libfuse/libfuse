@@ -231,6 +231,8 @@ static int request_fuservicemount_mount(const char *mountpoint,
 	if (mntopts) {
 		error = request_fuservicemount_str(FUSE_SERVICE_MNTOPTS_CMD,
 						   mntopts);
+		if (error > 0)
+			goto out_print;
 		if (error)
 			goto out;
 	}
@@ -246,6 +248,7 @@ static int request_fuservicemount_mount(const char *mountpoint,
 	if (error < 0)
 		goto out;
 
+out_print:
 	printf("mount result: %s\n", errno_name(error));
 	printed = 0;
 out:
@@ -310,7 +313,7 @@ int main(int argc, char *argv[])
 	const char *arg;
 	int ret = 1;
 
-	if (argc != 2 && argc != 3) {
+	if (argc < 2 || argc > 4) {
 		fprintf(stderr, "usage: %s socket-path <subtype>\n", argv[0]);
 		fprintf(stderr, "       %s open|open-bdev|open-after-mount <path>\n",
 			argv[0]);
@@ -318,6 +321,8 @@ int main(int argc, char *argv[])
 		fprintf(stderr, "       %s mount-elsewhere|mount-bind <mountpoint>\n",
 			argv[0]);
 		fprintf(stderr, "       %s mount-long-options <mountpoint>\n",
+			argv[0]);
+		fprintf(stderr, "       %s mount-options <mountpoint> <options>\n",
 			argv[0]);
 		fprintf(stderr, "       %s caps|exit-early\n", argv[0]);
 		return 1;
@@ -355,6 +360,9 @@ int main(int argc, char *argv[])
 			goto out;
 	} else if (!strcmp(mode, "mount-bind") && arg) {
 		if (try_bind_mount(arg))
+			goto out;
+	} else if (!strcmp(mode, "mount-options") && argc == 4) {
+		if (request_fuservicemount_mount(arg, 0, argv[3]))
 			goto out;
 	} else if (!strcmp(mode, "mount-long-options") && arg) {
 		if (try_long_options_mount(arg))
