@@ -389,6 +389,29 @@ static int check_sendbuf_size(int sockfd)
 	return -ENOBUFS;
 }
 
+/* A user who may connect could pass a socket as /dev/fuse and forge requests */
+static int check_peer(int sockfd)
+{
+	struct ucred peer;
+	socklen_t len = sizeof(peer);
+
+	if (getsockopt(sockfd, SOL_SOCKET, SO_PEERCRED, &peer, &len)) {
+		int error = errno;
+
+		fuse_log(FUSE_LOG_ERR, "fuse: service socket peer: %s\n",
+			 strerror(error));
+		return -error;
+	}
+
+	if (peer.uid != 0) {
+		fuse_log(FUSE_LOG_ERR, "fuse: service peer has uid %u, not root\n",
+			 peer.uid);
+		return -EPERM;
+	}
+
+	return 0;
+}
+
 static int find_socket_fd(int nr_fds)
 {
 	struct stat stbuf;
@@ -437,6 +460,10 @@ static int find_socket_fd(int nr_fds)
 		fuse_log(FUSE_LOG_ERR, "fuse: service socket is not AF_UNIX\n");
 		return -EAFNOSUPPORT;
 	}
+
+	ret = check_peer(SD_LISTEN_FDS_START);
+	if (ret)
+		return ret;
 
 	ret = check_sendbuf_size(SD_LISTEN_FDS_START);
 	if (ret)
