@@ -393,6 +393,8 @@ static int fuse_uring_commit_sqe(struct fuse_ring_pool *ring_pool,
 	int res = 0;
 
 	if (queue->app_owned) {
+		tsan_release_reply(se);
+
 		/*
 		 * App-owned ring: the SQE comes from the app's get_sqe() and
 		 * the app submits it. No lock, the reactor thread replies.
