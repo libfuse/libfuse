@@ -54,11 +54,9 @@ _assert_eq "$(service_result mount)" EINVAL "bind mount as $user"
 service_mount /etc/shadow "$TEST_MNT" open /etc/shadow
 _assert_eq "$(service_result request)" EACCES "open /etc/shadow as $user"
 
-# open() of /dev/kmsg depends on a capability and not on the file mode
-if [ "$(cat /proc/sys/kernel/dmesg_restrict)" = 1 ]; then
-	service_mount /dev/kmsg "$TEST_MNT" open /dev/kmsg
-	_assert_eq "$(service_result request)" EPERM "open /dev/kmsg as $user"
-fi
+# open() of /proc/1/maps depends on a capability and not on the file mode
+service_mount /proc/1/maps "$TEST_MNT" open /proc/1/maps
+_assert_eq "$(service_result request)" EACCES "open /proc/1/maps as $user"
 
 service_mount "$service_subtype" "$TEST_MNT" mount-options "$TEST_MNT" \
 	default_permissions,max_read=4096
