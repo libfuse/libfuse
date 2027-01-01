@@ -766,6 +766,17 @@ static int prepare_bdev(const struct mount_service *mo,
 	if (oc->block_size) {
 		int block_size = ntohl(oc->block_size);
 
+		/*
+		 * drop_privs() keeps CAP_SYS_ADMIN, so without this check a
+		 * non-root caller sets the block size of a device it opened.
+		 */
+		if (getuid() != 0) {
+			if (!quiet)
+				fprintf(stderr, "%s: %s: setting block size is privileged\n",
+					mo->msgtag, oc->path);
+			return -EPERM;
+		}
+
 		drop_privs();
 		ret = ioctl(fd, BLKBSZSET, &block_size);
 		if (ret) {

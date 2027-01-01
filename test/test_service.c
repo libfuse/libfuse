@@ -11,6 +11,7 @@
  *   test_service socket-path <subtype>
  *   test_service open <path>
  *   test_service open-bdev <path>
+ *   test_service open-bdev-size <path>
  *   test_service open-after-mount <path>
  *   test_service mount dir|file
  *   test_service mount-elsewhere <mountpoint>
@@ -127,14 +128,15 @@ out:
 
 /* @return 0 when the result was printed, negative errno otherwise */
 static int request_printed(const struct fuse_service *service,
-			   const char *path, bool blockdev)
+			   const char *path, bool blockdev,
+			   unsigned int block_size)
 {
 	int fd;
 	int ret;
 
 	if (blockdev)
 		ret = fuse_service_request_blockdev(service, path, O_RDONLY,
-						    0, 0, 0);
+						    0, 0, block_size);
 	else
 		ret = fuse_service_request_file(service, path, O_RDONLY, 0, 0);
 	if (ret)
@@ -317,6 +319,7 @@ int main(int argc, char *argv[])
 		fprintf(stderr, "usage: %s socket-path <subtype>\n", argv[0]);
 		fprintf(stderr, "       %s open|open-bdev|open-after-mount <path>\n",
 			argv[0]);
+		fprintf(stderr, "       %s open-bdev-size <path>\n", argv[0]);
 		fprintf(stderr, "       %s mount dir|file\n", argv[0]);
 		fprintf(stderr, "       %s mount-elsewhere|mount-bind <mountpoint>\n",
 			argv[0]);
@@ -370,11 +373,14 @@ int main(int argc, char *argv[])
 	} else if (!strcmp(mode, "open-after-mount") && arg) {
 		if (mount_printed(service, argv[0], S_IFDIR, NULL, &se) || !se)
 			goto out;
-		if (request_printed(service, arg, false))
+		if (request_printed(service, arg, false, 0))
 			goto out;
 	} else if ((!strcmp(mode, "open") || !strcmp(mode, "open-bdev")) &&
 		   arg) {
-		if (request_printed(service, arg, !strcmp(mode, "open-bdev")))
+		if (request_printed(service, arg, !strcmp(mode, "open-bdev"), 0))
+			goto out;
+	} else if (!strcmp(mode, "open-bdev-size") && arg) {
+		if (request_printed(service, arg, true, 4096))
 			goto out;
 	} else {
 		fprintf(stderr, "%s: unknown case %s\n", argv[0], mode);
