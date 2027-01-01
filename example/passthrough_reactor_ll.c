@@ -2539,7 +2539,7 @@ static int ptrll_join(void)
 		close(thread->dev_eventfd);
 	}
 	free(reactor.dev_reqs);
-	free(reactor.dev_payloads);
+	munmap(reactor.dev_payloads, (size_t)reactor.nr_dev_reqs * PTRLL_MAX_WRITE);
 	free(reactor.qids);
 	return error;
 }
@@ -2550,8 +2550,11 @@ static int ptrll_alloc_dev_requests(void)
 	size_t payloads_size = (size_t)reactor.nr_dev_reqs * PTRLL_MAX_WRITE;
 
 	reactor.dev_reqs = calloc(reactor.nr_dev_reqs, sizeof(*reactor.dev_reqs));
-	reactor.dev_payloads = aligned_alloc(getpagesize(), payloads_size);
-	if (!reactor.dev_reqs || !reactor.dev_payloads)
+
+	/* valgrind would report the data that io_uring reads into aligned_alloc() memory */
+	reactor.dev_payloads = mmap(NULL, payloads_size, PROT_READ | PROT_WRITE,
+				    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (!reactor.dev_reqs || reactor.dev_payloads == MAP_FAILED)
 		return -ENOMEM;
 
 	for (unsigned int idx = 0; idx < reactor.nr_dev_reqs; idx++) {
