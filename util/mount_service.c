@@ -44,6 +44,8 @@
 #endif
 #include "fuse_mount_compat.h"
 
+static int open_as_user(int dirfd, const char *path, int flags, mode_t mode);
+
 struct mount_service {
 	/* prefix for printing error messages */
 	const char *msgtag;
@@ -635,17 +637,14 @@ static int mount_service_send_required_files(struct mount_service *mo,
 {
 	int ret;
 
-	drop_privs();
-	mo->fusedevfd = open(fusedev, O_RDWR | O_CLOEXEC);
+	mo->fusedevfd = open_as_user(AT_FDCWD, fusedev, O_RDWR | O_CLOEXEC, 0);
 	if (mo->fusedevfd < 0) {
 		int error = errno;
 
-		restore_privs();
 		fprintf(stderr, "%s: %s: %s\n",
 			mo->msgtag, fusedev, strerror(error));
 		return -1;
 	}
-	restore_privs();
 
 	ret = mount_service_send_file(mo, FUSE_SERVICE_ARGV, mo->argvfd);
 	if (ret)
