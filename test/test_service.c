@@ -17,6 +17,7 @@
  *   test_service mount-elsewhere <mountpoint>
  *   test_service mount-bind <mountpoint>
  *   test_service mount-long-options <mountpoint>
+ *   test_service mount-options-fsopen <mountpoint> <options>
  *   test_service caps
  *   test_service exit-early
  *   test_service bye <code>
@@ -203,6 +204,23 @@ static int request_fuservicemount_str(uint32_t magic, const char *value)
 }
 
 /*
+ * Send the fsopen command without flags, so the helper mounts through
+ * fsopen/fsconfig instead of mount().
+ *
+ * @return errno in the helper's reply, -1 without a valid reply
+ */
+static int request_fuservicemount_fsopen(void)
+{
+	struct fuse_service_fsopen_command cmd = {
+		.p.magic = htonl(FUSE_SERVICE_FSOPEN_CMD),
+	};
+	int error;
+
+	error = request_fuservicemount(&cmd, sizeof(cmd));
+	return error;
+}
+
+/*
  * Ask the helper to mount / on @mountpoint with flags or options that libfuse
  * never sends, so the commands are written to the socket directly. Without an
  * fsopen command the helper uses mount().
@@ -239,6 +257,67 @@ static int request_fuservicemount_mount(const char *mountpoint,
 		if (error)
 			goto out;
 	}
+
+	mntpt->p.magic = htonl(FUSE_SERVICE_MNTPT_CMD);
+	mntpt->expected_fmt = htons(S_IFDIR);
+	strcpy(mntpt->value, mountpoint);
+	error = request_fuservicemount(mntpt, mntpt_size);
+	if (error)
+		goto out;
+
+	error = request_fuservicemount(&mount_cmd, sizeof(mount_cmd));
+	if (error < 0)
+		goto out;
+
+out_print:
+	printf("mount result: %s\n", errno_name(error));
+	printed = 0;
+out:
+	free(mntpt);
+	return printed;
+}
+
+/*
+ * Ask the helper to mount / on @mountpoint through fsopen, with the source
+ * and the mount options sent before the fsopen command. The commands are
+ * written to the socket directly, in an order libfuse never sends.
+ *
+ * @param mntopts  mount options, or NULL
+ * @return 0 when the result was printed, -1 otherwise
+ */
+static int request_fuservicemount_fsopen_mount(const char *mountpoint,
+					       const char *mntopts)
+{
+	const size_t mntpt_size =
+		sizeof_fuse_service_mountpoint_command(strlen(mountpoint));
+	struct fuse_service_mountpoint_command *mntpt;
+	struct fuse_service_mount_command mount_cmd = {
+		.p.magic = htonl(FUSE_SERVICE_MOUNT_CMD),
+		.ms_flags = htonl(0),
+	};
+	int printed = -1;
+	int error;
+
+	mntpt = calloc(1, mntpt_size);
+	if (!mntpt)
+		goto out;
+
+	error = request_fuservicemount_str(FUSE_SERVICE_SOURCE_CMD, "/");
+	if (error)
+		goto out;
+
+	if (mntopts) {
+		error = request_fuservicemount_str(FUSE_SERVICE_MNTOPTS_CMD,
+						   mntopts);
+		if (error > 0)
+			goto out_print;
+		if (error)
+			goto out;
+	}
+
+	error = request_fuservicemount_fsopen();
+	if (error)
+		goto out;
 
 	mntpt->p.magic = htonl(FUSE_SERVICE_MNTPT_CMD);
 	mntpt->expected_fmt = htons(S_IFDIR);
@@ -328,6 +407,8 @@ int main(int argc, char *argv[])
 			argv[0]);
 		fprintf(stderr, "       %s mount-options <mountpoint> <options>\n",
 			argv[0]);
+		fprintf(stderr, "       %s mount-options-fsopen <mountpoint> <options>\n",
+			argv[0]);
 		fprintf(stderr, "       %s caps|exit-early\n", argv[0]);
 		fprintf(stderr, "       %s bye <code>\n", argv[0]);
 		return 1;
@@ -368,6 +449,9 @@ int main(int argc, char *argv[])
 			goto out;
 	} else if (!strcmp(mode, "mount-options") && argc == 4) {
 		if (request_fuservicemount_mount(arg, 0, argv[3]))
+			goto out;
+	} else if (!strcmp(mode, "mount-options-fsopen") && argc == 4) {
+		if (request_fuservicemount_fsopen_mount(arg, argv[3]))
 			goto out;
 	} else if (!strcmp(mode, "mount-long-options") && arg) {
 		if (try_long_options_mount(arg))

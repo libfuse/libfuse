@@ -1047,17 +1047,6 @@ static int mount_service_handle_source_cmd(struct mount_service *mo,
 		return mount_service_send_reply(mo, error);
 	}
 
-#ifdef HAVE_NEW_MOUNT_API
-	if (mo->fsopenfd >= 0) {
-		int ret = fuse_apply_fsconfig_opt_string(mo->fsopenfd, "source",
-							 oc->value);
-		if (ret < 0) {
-			free(source);
-			return mount_service_send_reply(mo, -ret);
-		}
-	}
-#endif
-
 	mo->source = source;
 	return mount_service_send_reply(mo, 0);
 }
@@ -1080,7 +1069,6 @@ static int mount_service_handle_mntopts_cmd(struct mount_service *mo,
 	struct fuse_service_string_command *oc =
 			container_of(p, struct fuse_service_string_command, p);
 	char *tokstr = oc->value;
-	const char *tok;
 	char *savetok;
 	char *mntopts;
 
@@ -1113,6 +1101,8 @@ static int mount_service_handle_mntopts_cmd(struct mount_service *mo,
 
 	/* strtok_r mutates tokstr aka oc->value */
 	if (getuid() != 0) {
+		const char *tok;
+
 		while ((tok = strtok_r(tokstr, ",", &savetok)) != NULL) {
 			if (!nonroot_mntopt_allowed(tok)) {
 				if (!strcmp(tok, "allow_other"))
@@ -1130,17 +1120,6 @@ static int mount_service_handle_mntopts_cmd(struct mount_service *mo,
 			tokstr = NULL;
 		}
 	}
-
-#ifdef HAVE_NEW_MOUNT_API
-	if (mo->fsopenfd >= 0) {
-		int ret = fuse_apply_fsconfig_mount_opts(mo->fsopenfd, mntopts);
-
-		if (ret < 0) {
-			free(mntopts);
-			return mount_service_send_reply(mo, -ret);
-		}
-	}
-#endif
 
 	mo->mntopts = mntopts;
 	return mount_service_send_reply(mo, 0);
@@ -1567,6 +1546,23 @@ static int mount_service_fsopen_mount(struct mount_service *mo,
 	ms_flags = fuse_ms_flags_to_mount_attrs(ms_flags, &attr_flags);
 	if (ms_flags)
 		return FUSE_MOUNT_FALLBACK_NEEDED;
+
+	if (mo->source) {
+		ret = fuse_apply_fsconfig_opt_string(mo->fsopenfd, "source",
+						     mo->source);
+		if (ret < 0) {
+			error = -ret;
+			goto fail_fsconfig;
+		}
+	}
+
+	if (mo->mntopts) {
+		ret = fuse_apply_fsconfig_mount_opts(mo->fsopenfd, mo->mntopts);
+		if (ret < 0) {
+			error = -ret;
+			goto fail_fsconfig;
+		}
+	}
 
 	ret = fuse_fsconfig_subtype(mo->fsopenfd, mo->subtype);
 	if (ret < 0) {
