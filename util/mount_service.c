@@ -840,6 +840,34 @@ static bool option_value_in_cmdline(int argc, const char * const argv[],
 	return !ret && match.found;
 }
 
+/*
+ * drop_privs() keeps the capabilities, and with CAP_SYSLOG the user would get
+ * /dev/kmsg opened in spite of kernel.dmesg_restrict.
+ */
+static int open_as_user(int dirfd, const char *path, int flags, mode_t mode)
+{
+	const uid_t euid = geteuid();
+	const gid_t egid = getegid();
+	int error = 0;
+	int fd = -1;
+
+	if (setegid(getgid()) || seteuid(getuid())) {
+		error = errno;
+	} else {
+		fd = openat(dirfd, path, flags, mode);
+		if (fd < 0)
+			error = errno;
+	}
+
+	if (seteuid(euid) || setegid(egid)) {
+		perror("fuservicemount: cannot restore privileges");
+		exit(EXIT_FAILURE);
+	}
+
+	errno = error;
+	return fd;
+}
+
 static int mount_service_open_path(const struct mount_service *mo,
 				   mode_t expected_fmt,
 				   struct fuse_service_packet *p, size_t psz,
@@ -885,8 +913,8 @@ static int mount_service_open_path(const struct mount_service *mo,
 
 	open_flags = ntohl(oc->open_flags) | O_CLOEXEC;
 	/* After fchdir to the mountpoint, a relative path would resolve there */
-	drop_privs();
-	fd = openat(mo->cwdfd, oc->path, open_flags, ntohl(oc->create_mode));
+	fd = open_as_user(mo->cwdfd, oc->path, open_flags,
+			  ntohl(oc->create_mode));
 	if (fd < 0) {
 		int error = errno;
 
@@ -894,13 +922,11 @@ static int mount_service_open_path(const struct mount_service *mo,
 		 * Don't print a busy device error report because the
 		 * filesystem might decide to retry.
 		 */
-		restore_privs();
 		if (error != EBUSY && !(request_flags & FUSE_SERVICE_OPEN_QUIET))
 			fprintf(stderr, "%s: %s: %s\n",
 				mo->msgtag, oc->path, strerror(error));
 		return mount_service_send_file_error(mo, error, oc->path);
 	}
-	restore_privs();
 
 	if (S_ISBLK(expected_fmt)) {
 		ret = prepare_bdev(mo, oc, fd, request_flags);

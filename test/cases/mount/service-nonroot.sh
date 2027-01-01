@@ -2,8 +2,8 @@
 # GROUP: mount
 #
 # fuservicemount3 installed setuid and run by an unprivileged user mounts only
-# on a directory that user can write, refuses a bind mount, and never offers
-# fuseblk.
+# on a directory that user can write, opens only files that user can open,
+# refuses a bind mount, and never offers fuseblk.
 
 _fuse_no_mount_needed=1
 . "$TEST_LIB/common.sh"
@@ -49,6 +49,15 @@ _assert_eq "$(service_result mount)" EPERM \
 
 service_mount "$service_subtype" "$TEST_MNT" mount-bind "$TEST_MNT"
 _assert_eq "$(service_result mount)" EINVAL "bind mount as $user"
+
+service_mount /etc/shadow "$TEST_MNT" open /etc/shadow
+_assert_eq "$(service_result request)" EACCES "open /etc/shadow as $user"
+
+# open() of /dev/kmsg depends on a capability and not on the file mode
+if [ "$(cat /proc/sys/kernel/dmesg_restrict)" = 1 ]; then
+	service_mount /dev/kmsg "$TEST_MNT" open /dev/kmsg
+	_assert_eq "$(service_result request)" EPERM "open /dev/kmsg as $user"
+fi
 
 # allow_other depends on user_allow_other in the system fuse.conf
 service_mount "$service_subtype" "$TEST_MNT" caps
