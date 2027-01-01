@@ -555,9 +555,14 @@ static void lo_forget_one(fuse_req_t req, fuse_ino_t ino, uint64_t nlookup)
 	struct lo_inode *inode = lo_inode(req, ino);
 
 	if (lo_debug(req)) {
+		uint64_t refcount;
+
+		pthread_mutex_lock(&lo->mutex);
+		refcount = inode->refcount;
+		pthread_mutex_unlock(&lo->mutex);
 		fuse_log(FUSE_LOG_DEBUG, "  forget %lli %lli -%lli\n",
 			(unsigned long long) ino,
-			(unsigned long long) inode->refcount,
+			(unsigned long long) refcount,
 			(unsigned long long) nlookup);
 	}
 
