@@ -259,6 +259,10 @@ Security model
   - The only setuid-root component is fuservicemount3, which performs just the
     mount and the file-descriptor hand-off.
 
+  - The server only talks to a peer that runs as root. A user who may connect
+    to the socket cannot leave out fuservicemount3 and pass something else as
+    /dev/fuse.
+
 This is the same trust boundary as fusermount3, but with the filesystem
 implementation itself kept out of the privileged and caller-facing paths.
 
