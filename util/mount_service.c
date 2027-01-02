@@ -635,17 +635,15 @@ static int mount_service_send_required_files(struct mount_service *mo,
 {
 	int ret;
 
-	drop_privs();
-	mo->fusedevfd = open(fusedev, O_RDWR | O_CLOEXEC);
+	mo->fusedevfd = open_as_user(mo->msgtag, AT_FDCWD, fusedev,
+				     O_RDWR | O_CLOEXEC, 0);
 	if (mo->fusedevfd < 0) {
 		int error = errno;
 
-		restore_privs();
 		fprintf(stderr, "%s: %s: %s\n",
 			mo->msgtag, fusedev, strerror(error));
 		return -1;
 	}
-	restore_privs();
 
 	ret = mount_service_send_file(mo, FUSE_SERVICE_ARGV, mo->argvfd);
 	if (ret)
@@ -766,6 +764,17 @@ static int prepare_bdev(const struct mount_service *mo,
 	if (oc->block_size) {
 		int block_size = ntohl(oc->block_size);
 
+		/*
+		 * drop_privs() keeps CAP_SYS_ADMIN, so without this check a
+		 * non-root caller sets the block size of a device it opened.
+		 */
+		if (getuid() != 0) {
+			if (!quiet)
+				fprintf(stderr, "%s: %s: setting block size is privileged\n",
+					mo->msgtag, oc->path);
+			return -EPERM;
+		}
+
 		drop_privs();
 		ret = ioctl(fd, BLKBSZSET, &block_size);
 		if (ret) {
@@ -840,34 +849,6 @@ static bool option_value_in_cmdline(int argc, const char * const argv[],
 	return !ret && match.found;
 }
 
-/*
- * drop_privs() keeps the capabilities, and with CAP_SYSLOG the user would get
- * /dev/kmsg opened in spite of kernel.dmesg_restrict.
- */
-static int open_as_user(int dirfd, const char *path, int flags, mode_t mode)
-{
-	const uid_t euid = geteuid();
-	const gid_t egid = getegid();
-	int error = 0;
-	int fd = -1;
-
-	if (setegid(getgid()) || seteuid(getuid())) {
-		error = errno;
-	} else {
-		fd = openat(dirfd, path, flags, mode);
-		if (fd < 0)
-			error = errno;
-	}
-
-	if (seteuid(euid) || setegid(egid)) {
-		perror("fuservicemount: cannot restore privileges");
-		exit(EXIT_FAILURE);
-	}
-
-	errno = error;
-	return fd;
-}
-
 static int mount_service_open_path(const struct mount_service *mo,
 				   mode_t expected_fmt,
 				   struct fuse_service_packet *p, size_t psz,
@@ -915,7 +896,7 @@ static int mount_service_open_path(const struct mount_service *mo,
 
 	open_flags = ntohl(oc->open_flags) | O_CLOEXEC;
 	/* After fchdir to the mountpoint, a relative path would resolve there */
-	fd = open_as_user(mo->cwdfd, oc->path, open_flags,
+	fd = open_as_user(mo->msgtag, mo->cwdfd, oc->path, open_flags,
 			  ntohl(oc->create_mode));
 	if (fd < 0) {
 		int error = errno;
@@ -1066,17 +1047,6 @@ static int mount_service_handle_source_cmd(struct mount_service *mo,
 		return mount_service_send_reply(mo, error);
 	}
 
-#ifdef HAVE_NEW_MOUNT_API
-	if (mo->fsopenfd >= 0) {
-		int ret = fuse_apply_fsconfig_opt_string(mo->fsopenfd, "source",
-							 oc->value);
-		if (ret < 0) {
-			free(source);
-			return mount_service_send_reply(mo, -ret);
-		}
-	}
-#endif
-
 	mo->source = source;
 	return mount_service_send_reply(mo, 0);
 }
@@ -1099,7 +1069,6 @@ static int mount_service_handle_mntopts_cmd(struct mount_service *mo,
 	struct fuse_service_string_command *oc =
 			container_of(p, struct fuse_service_string_command, p);
 	char *tokstr = oc->value;
-	const char *tok;
 	char *savetok;
 	char *mntopts;
 
@@ -1132,6 +1101,8 @@ static int mount_service_handle_mntopts_cmd(struct mount_service *mo,
 
 	/* strtok_r mutates tokstr aka oc->value */
 	if (getuid() != 0) {
+		const char *tok;
+
 		while ((tok = strtok_r(tokstr, ",", &savetok)) != NULL) {
 			if (!nonroot_mntopt_allowed(tok)) {
 				if (!strcmp(tok, "allow_other"))
@@ -1149,17 +1120,6 @@ static int mount_service_handle_mntopts_cmd(struct mount_service *mo,
 			tokstr = NULL;
 		}
 	}
-
-#ifdef HAVE_NEW_MOUNT_API
-	if (mo->fsopenfd >= 0) {
-		int ret = fuse_apply_fsconfig_mount_opts(mo->fsopenfd, mntopts);
-
-		if (ret < 0) {
-			free(mntopts);
-			return mount_service_send_reply(mo, -ret);
-		}
-	}
-#endif
 
 	mo->mntopts = mntopts;
 	return mount_service_send_reply(mo, 0);
@@ -1586,6 +1546,23 @@ static int mount_service_fsopen_mount(struct mount_service *mo,
 	ms_flags = fuse_ms_flags_to_mount_attrs(ms_flags, &attr_flags);
 	if (ms_flags)
 		return FUSE_MOUNT_FALLBACK_NEEDED;
+
+	if (mo->source) {
+		ret = fuse_apply_fsconfig_opt_string(mo->fsopenfd, "source",
+						     mo->source);
+		if (ret < 0) {
+			error = -ret;
+			goto fail_fsconfig;
+		}
+	}
+
+	if (mo->mntopts) {
+		ret = fuse_apply_fsconfig_mount_opts(mo->fsopenfd, mo->mntopts);
+		if (ret < 0) {
+			error = -ret;
+			goto fail_fsconfig;
+		}
+	}
 
 	ret = fuse_fsconfig_subtype(mo->fsopenfd, mo->subtype);
 	if (ret < 0) {
@@ -2062,6 +2039,8 @@ int mount_service_main(int argc, char *argv[])
 
 	ret = EXIT_SUCCESS;
 out:
+	if (ret != MOUNT_SERVICE_FALLBACK_NEEDED)
+		ret = mo.mounted ? EXIT_SUCCESS : EXIT_FAILURE;
 	mount_service_destroy(&mo);
 	return ret;
 }

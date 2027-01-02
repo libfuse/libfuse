@@ -294,6 +294,7 @@ fuse_test_assert_source <mnt> <source>...      # any one is acceptable
 fuse_test_assert_utab_target <mnt>             # recorded in /run/mount/utab
 fuse_test_refute_utab_target <mnt>             # not recorded there
 fuse_test_fusermount_rejects <mnt> <reason>    # fusermount3 refuses to mount it
+fuse_test_fusermount_kmsg_open <helper> <mnt> <uid> <gid> # /dev/kmsg open error
 fuse_test_fusermount_overmount <uid> <dir>     # -u spares mounts on top
 fuse_test_fusermount_sync_init_swap <dir>      # utab names the real mountpoint
 
