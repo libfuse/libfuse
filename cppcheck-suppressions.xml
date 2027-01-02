@@ -40,4 +40,11 @@
     <fileName>*/util/fusermount.c</fileName>
     <symbolName>copy</symbolName>
   </suppress>
+
+  <!-- !FUSE_NODE_SLAB fallback must match the non-const declaration -->
+  <suppress>
+    <id>constParameterPointer</id>
+    <fileName>*/lib/node_slab.c</fileName>
+    <symbolName>pool</symbolName>
+  </suppress>
 </suppressions>
