@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <fnmatch.h>
 #include <mntent.h>
 #include <unistd.h>
@@ -379,6 +380,36 @@ void restore_privs(void)
 		setfsuid(oldfsuid);
 		setfsgid(oldfsgid);
 	}
+}
+
+/*
+ * drop_privs() keeps the capabilities, and with CAP_SYSLOG the user would get
+ * /dev/kmsg opened in spite of kernel.dmesg_restrict.
+ */
+int open_as_user(const char *progname, int dirfd, const char *path,
+		 int flags, mode_t mode)
+{
+	const uid_t euid = geteuid();
+	const gid_t egid = getegid();
+	int error = 0;
+	int fd = -1;
+
+	if (setegid(getgid()) || seteuid(getuid())) {
+		error = errno;
+	} else {
+		fd = openat(dirfd, path, flags, mode);
+		if (fd < 0)
+			error = errno;
+	}
+
+	if (seteuid(euid) || setegid(egid)) {
+		fprintf(stderr, "%s: cannot restore privileges: %s\n",
+			progname, strerror(errno));
+		exit(EXIT_FAILURE);
+	}
+
+	errno = error;
+	return fd;
 }
 
 int check_nonroot_mount_count(const char *progname)

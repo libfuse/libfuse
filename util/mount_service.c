@@ -44,8 +44,6 @@
 #endif
 #include "fuse_mount_compat.h"
 
-static int open_as_user(int dirfd, const char *path, int flags, mode_t mode);
-
 struct mount_service {
 	/* prefix for printing error messages */
 	const char *msgtag;
@@ -637,7 +635,8 @@ static int mount_service_send_required_files(struct mount_service *mo,
 {
 	int ret;
 
-	mo->fusedevfd = open_as_user(AT_FDCWD, fusedev, O_RDWR | O_CLOEXEC, 0);
+	mo->fusedevfd = open_as_user(mo->msgtag, AT_FDCWD, fusedev,
+				     O_RDWR | O_CLOEXEC, 0);
 	if (mo->fusedevfd < 0) {
 		int error = errno;
 
@@ -850,34 +849,6 @@ static bool option_value_in_cmdline(int argc, const char * const argv[],
 	return !ret && match.found;
 }
 
-/*
- * drop_privs() keeps the capabilities, and with CAP_SYSLOG the user would get
- * /dev/kmsg opened in spite of kernel.dmesg_restrict.
- */
-static int open_as_user(int dirfd, const char *path, int flags, mode_t mode)
-{
-	const uid_t euid = geteuid();
-	const gid_t egid = getegid();
-	int error = 0;
-	int fd = -1;
-
-	if (setegid(getgid()) || seteuid(getuid())) {
-		error = errno;
-	} else {
-		fd = openat(dirfd, path, flags, mode);
-		if (fd < 0)
-			error = errno;
-	}
-
-	if (seteuid(euid) || setegid(egid)) {
-		perror("fuservicemount: cannot restore privileges");
-		exit(EXIT_FAILURE);
-	}
-
-	errno = error;
-	return fd;
-}
-
 static int mount_service_open_path(const struct mount_service *mo,
 				   mode_t expected_fmt,
 				   struct fuse_service_packet *p, size_t psz,
@@ -925,7 +896,7 @@ static int mount_service_open_path(const struct mount_service *mo,
 
 	open_flags = ntohl(oc->open_flags) | O_CLOEXEC;
 	/* After fchdir to the mountpoint, a relative path would resolve there */
-	fd = open_as_user(mo->cwdfd, oc->path, open_flags,
+	fd = open_as_user(mo->msgtag, mo->cwdfd, oc->path, open_flags,
 			  ntohl(oc->create_mode));
 	if (fd < 0) {
 		int error = errno;

@@ -1076,6 +1076,40 @@ def cmd_fusermount_rejects(mountpoint, reason):
              '%s is a mountpoint after a refused mount' % mountpoint)
 
 
+def cmd_fusermount_kmsg_open(helper, mountpoint, uid, gid):
+    """Require a setuid helper to report the /dev/kmsg open failure."""
+    import socket
+
+    wanted = 'failed to open /dev/kmsg'
+    reuid = '--reuid=' + uid
+    regid = '--regid=' + gid
+    command = ['setpriv', reuid, regid, '--clear-groups']
+    command.append(helper)
+    command.append('-o')
+    command.append('rw')
+    command.append(mountpoint)
+
+    env = dict(os.environ)
+    socket_pair = socket.socketpair()
+    parent = socket_pair[0]
+    child = socket_pair[1]
+    try:
+        helper_fd = child.fileno()
+        env['_FUSE_COMMFD'] = str(helper_fd)
+        env['FUSE_KERN_DEVICE'] = '/dev/kmsg'
+        proc = subprocess.run(command, env=env, pass_fds=(helper_fd,),
+                              stderr=subprocess.PIPE,
+                              universal_newlines=True, timeout=30)
+    finally:
+        parent.close()
+        child.close()
+
+    _require(proc.returncode != 0,
+             'helper exited zero after opening /dev/kmsg')
+    _require(wanted in proc.stderr,
+             'expected %r on stderr, got: %s' % (wanted, proc.stderr))
+
+
 def _sync_init_start(mountpoint):
     """Run fusermount3 --sync-init up to its wait before the mount.
 
@@ -1400,6 +1434,8 @@ def build_parser():
     add('fuse_test_refute_utab_target', cmd_refute_utab_target, 'mnt')
     add('fuse_test_fusermount_rejects', cmd_fusermount_rejects,
         'mountpoint', 'reason')
+    add('fuse_test_fusermount_kmsg_open', cmd_fusermount_kmsg_open,
+        'helper', 'mountpoint', 'uid', 'gid')
     add('fuse_test_fusermount_overmount', cmd_fusermount_overmount,
         'uid', 'workdir')
     add('fuse_test_fusermount_sync_init_swap', cmd_fusermount_sync_init_swap,

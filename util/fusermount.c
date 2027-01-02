@@ -1222,10 +1222,8 @@ static int open_fuse_device(const char *dev)
 {
 	int fd;
 
-	drop_privs();
-
 	/* codeql[cpp/path-injection] dev is verified */
-	fd = open(dev, O_RDWR);
+	fd = open_as_user(progname, AT_FDCWD, dev, O_RDWR, 0);
 	if (fd == -1) {
 		if (errno == ENODEV || errno == ENOENT)/* check for ENOENT too, for the udev case */
 			fprintf(stderr,
@@ -1235,7 +1233,6 @@ static int open_fuse_device(const char *dev)
 			fprintf(stderr,
 				"%s: failed to open %s: %s\n", progname, dev, strerror(errno));
 	}
-	restore_privs();
 	return fd;
 }
 

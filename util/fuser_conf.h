@@ -45,6 +45,8 @@ bool service_open_path_listed(const char *subtype, const char *path);
 
 void drop_privs(void);
 void restore_privs(void);
+int open_as_user(const char *progname, int dirfd, const char *path,
+		 int flags, mode_t mode);
 
 int check_nonroot_mount_count(const char *progname);
 
