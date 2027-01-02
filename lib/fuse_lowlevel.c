@@ -297,7 +297,7 @@ void fuse_free_req(fuse_req_t req)
 		pthread_mutex_unlock(&se->lock);
 	}
 
-	/* A uring entry is embedded in its queue and never destroyed here. */
+	/* A uring entry belongs to its queue and is never destroyed here. */
 	if (!is_uring && !ctr)
 		destroy_req(req);
 }
@@ -588,7 +588,8 @@ size_t fuse_add_direntry_plus(fuse_req_t req, char *buf, size_t bufsize,
 }
 
 static void fill_open(struct fuse_open_out *arg,
-		      const struct fuse_file_info *f)
+		      const struct fuse_file_info *f,
+		      const struct fuse_session *se)
 {
 	arg->fh = f->fh;
 	if (f->backing_id > 0) {
@@ -605,6 +606,16 @@ static void fill_open(struct fuse_open_out *arg,
 		arg->open_flags |= FOPEN_NONSEEKABLE;
 	if (f->noflush)
 		arg->open_flags |= FOPEN_NOFLUSH;
+	if (f->io_uring_zero_copy && se->uring.app_owned) {
+		arg->open_flags |= FOPEN_IO_URING_ZERO_COPY;
+	} else if (f->io_uring_zero_copy) {
+		static atomic_bool logged;
+		const bool was_logged = atomic_exchange(&logged, true);
+
+		if (!was_logged)
+			fuse_log(FUSE_LOG_ERR,
+				 "fuse: io_uring_zero_copy ignored, it needs fuse_uring_use_app_rings()\n");
+	}
 	if (f->parallel_direct_writes)
 		arg->open_flags |= FOPEN_PARALLEL_DIRECT_WRITES;
 	/*
@@ -642,7 +653,7 @@ int fuse_reply_create(fuse_req_t req, const struct fuse_entry_param *e,
 
 	memset(buf, 0, sizeof(buf));
 	fill_entry(earg, e);
-	fill_open(oarg, f);
+	fill_open(oarg, f, req->se);
 	return send_reply_ok(req, buf,
 			     entrysize + sizeof(struct fuse_open_out));
 }
@@ -697,7 +708,7 @@ int fuse_reply_open(fuse_req_t req, const struct fuse_file_info *f)
 	struct fuse_open_out arg;
 
 	memset(&arg, 0, sizeof(arg));
-	fill_open(&arg, f);
+	fill_open(&arg, f, req->se);
 	return send_reply_ok(req, &arg, sizeof(arg));
 }
 
@@ -2889,6 +2900,18 @@ static void report_init_test_status(struct fuse_session *se, int ring_rc,
 		EMIT_INIT_STATUS_LINE("sync_init=off:%s", se->sync_init_off_reason);
 }
 
+/* Lets the queues be set up, called once the kernel completed FUSE_INIT */
+static void fuse_uring_finish_init(struct fuse_session *se)
+{
+	const bool enabled = se->uring.enabled;
+
+	if (se->uring.app_owned)
+		atomic_store(&se->uring.app_queue_setup_status,
+			     enabled ? 0 : -ENODEV);
+	else if (enabled)
+		fuse_uring_wake_ring_threads(se);
+}
+
 /* Prevent bogus data races (bogus since "init" is called before
  * multi-threading becomes relevant */
 static __attribute__((no_sanitize("thread"))) void
@@ -3219,7 +3242,13 @@ _do_init(fuse_req_t req, const fuse_ino_t nodeid, const void *op_in,
 
 	/* XXX: Add an option to make non-available io-uring fatal */
 	if (enable_io_uring) {
-		ring_rc = fuse_uring_start(se);
+		/*
+		 * App-owned (reactor) mode allocates the queues here too but
+		 * spawns no libfuse ring threads; the application owns the ring
+		 * and submits the REGISTER SQEs after the INIT reply.
+		 */
+		ring_rc = se->uring.app_owned ? fuse_uring_app_start(se) :
+			  fuse_uring_start(se);
 
 		if (ring_rc != 0) {
 			fuse_log(FUSE_LOG_INFO,
@@ -3289,8 +3318,8 @@ _do_init(fuse_req_t req, const fuse_ino_t nodeid, const void *op_in,
 	 * REGISTER race ahead of initialization and get -EAGAIN, so defer the
 	 * wake to fuse_session_mount_new_api() after the mount returns.
 	 */
-	if (enable_io_uring && !se->is_sync_init)
-		fuse_uring_wake_ring_threads(se);
+	if (!se->is_sync_init)
+		fuse_uring_finish_init(se);
 
 	/*
 	 * With sync init the daemon needs to signal success after the mount
@@ -3829,12 +3858,91 @@ bool fuse_req_is_uring(fuse_req_t req)
 
 #ifndef HAVE_URING
 int fuse_req_get_payload(fuse_req_t req, char **payload, size_t *payload_sz,
-			 void **mr)
+			 void **mem_handle)
 {
 	(void)req;
 	(void)payload;
 	(void)payload_sz;
-	(void)mr;
+	(void)mem_handle;
+	return -ENOTSUP;
+}
+
+int fuse_uring_use_app_rings(struct fuse_session *se,
+			     const struct fuse_uring_app_ops *ops,
+			     size_t op_size)
+{
+	(void)se;
+	(void)ops;
+	(void)op_size;
+	return -ENOTSUP;
+}
+
+int fuse_req_get_zero_copy_index(fuse_req_t req)
+{
+	(void)req;
+	return -1;
+}
+
+size_t fuse_app_uring_get_entry_size(void)
+{
+	return 0;
+}
+
+struct fuse_ring_ent *fuse_app_uring_get_entry(fuse_req_t req)
+{
+	(void)req;
+	return NULL;
+}
+
+size_t fuse_app_uring_get_bufpool_chunk_sz(const struct fuse_session *se)
+{
+	(void)se;
+	return 0;
+}
+
+int fuse_app_uring_get_nr_queues(const struct fuse_session *se)
+{
+	(void)se;
+	return 0;
+}
+
+unsigned int fuse_app_uring_get_ring_flags(const struct fuse_session *se)
+{
+	(void)se;
+	return 0;
+}
+
+void fuse_app_uring_process_cqe(struct fuse_ring_ent *fuse_ring_ent,
+				const struct io_uring_cqe *cqe)
+{
+	(void)fuse_ring_ent;
+	(void)cqe;
+}
+
+int fuse_app_uring_prepare_queue(struct fuse_session *se, unsigned int qid,
+				 const struct fuse_uring_queue_params *params)
+{
+	(void)params;
+	(void)qid;
+	(void)se;
+	return -ENOTSUP;
+}
+
+int fuse_app_uring_add_bufpool(struct fuse_session *se, unsigned int qid,
+			       const struct fuse_uring_bufpool *pool)
+{
+	(void)pool;
+	(void)qid;
+	(void)se;
+	return -ENOTSUP;
+}
+
+int fuse_app_uring_register_entry(struct fuse_session *se, unsigned int qid,
+				  struct fuse_ring_ent *ent)
+{
+	(void)ent;
+	(void)qid;
+	(void)se;
 	return -ENOTSUP;
 }
 #endif
@@ -4350,17 +4458,22 @@ clear_pipe:
 	goto out_free;
 }
 
-void fuse_session_process_uring_cqe(struct fuse_session *se,
+void fuse_session_process_uring_cqe(struct fuse_session *se, int qid,
 				    struct fuse_req *req,
 				    struct fuse_in_header *in, void *op_in,
 				    void *op_payload, size_t payload_len)
 {
+	const int zero_copy_index = fuse_req_get_zero_copy_index(req);
 	int err;
 
 	/* For io_uring, extensions are in the payload buffer, not appended to 'in' header. */
 	fuse_session_in2req(req, in);
 	if (in->total_extlen)
 		fuse_req_parse_extensions(req, in->total_extlen, op_payload, payload_len);
+
+	// For zero copy, a write handler that uses op_payload would write wrong data to the file.
+	if (in->opcode == FUSE_WRITE && zero_copy_index >= 0)
+		op_payload = NULL;
 
 	if (se->debug && req->secctx_len > 0) {
 		fuse_log(FUSE_LOG_DEBUG,
@@ -4384,8 +4497,8 @@ void fuse_session_process_uring_cqe(struct fuse_session *se,
 	if (se->debug) {
 		fuse_log(
 			FUSE_LOG_DEBUG,
-			"cqe unique: %llu, opcode: %s (%i), nodeid: %llu, insize: %zu, pid: %u\n",
-			(unsigned long long)in->unique,
+			"cqe unique: %llu, qid=%d, opcode: %s (%i), nodeid: %llu, insize: %zu, pid: %u\n",
+			(unsigned long long)in->unique, qid,
 			opname((enum fuse_opcode)in->opcode), in->opcode,
 			(unsigned long long)in->nodeid, payload_len, in->pid);
 	}
@@ -4465,6 +4578,8 @@ static void fuse_session_free(struct fuse_session *se)
 	/* Closing this lets the auto_unmount fusermount3 helper exit. */
 	if (se->auto_unmount_fd != -1)
 		close(se->auto_unmount_fd);
+	if (se->exit_fd != -1)
+		close(se->exit_fd);
 	if (se->io != NULL)
 		free(se->io);
 	fuse_destroy_mount_opts(se->mo);
@@ -4494,11 +4609,17 @@ void fuse_session_put(struct fuse_session *se)
 		return;
 	}
 
+	if (se->uring.app_ops.session_released)
+		se->uring.app_ops.session_released(se->uring.app_ctx);
 	fuse_session_free(se);
 }
 
 void fuse_session_destroy(struct fuse_session *se)
 {
+	/* free_payload_mem() gets app_ctx, so the pool goes before op.destroy */
+	if (se->uring.app_owned)
+		fuse_uring_destroy(se);
+
 	/* on the caller's thread: userdata may not outlive this call */
 	if (READ_ONCE(se->got_init) && !se->got_destroy) {
 		if (se->op.destroy)
@@ -4840,6 +4961,7 @@ fuse_session_new_versioned(struct fuse_args *args,
 	se->ref_cnt = 1;
 	se->fd = -1;
 	se->init_wakeup_fd = -1;
+	se->exit_fd = -1;
 	se->auto_unmount_fd = -1;
 	se->conn.max_write = FUSE_DEFAULT_MAX_PAGES_LIMIT * getpagesize();
 	se->bufsize = se->conn.max_write + FUSE_BUFFER_HEADER_SIZE;
@@ -5442,8 +5564,8 @@ err:
 	 * completed, the connection is initialized and REGISTER can be sent, so
 	 * wake them here
 	 */
-	if (se->is_sync_init && se->uring.enabled)
-		fuse_uring_wake_ring_threads(se);
+	if (se->is_sync_init)
+		fuse_uring_finish_init(se);
 
 	free(mtab_opts);
 	free(mtab_opts_with_fd);
@@ -5627,11 +5749,31 @@ void fuse_session_exit(struct fuse_session *se)
 	atomic_store(&fuse_exiting, true);
 	atomic_store_explicit(&se->mt_exited, 1, memory_order_relaxed);
 	sem_post(&se->mt_finish);
+	if (se->exit_fd != -1) {
+		const uint64_t one = 1;
+		ssize_t res = write(se->exit_fd, &one, sizeof(one));
+
+		/* a full eventfd counter is still readable */
+		(void)res;
+	}
+}
+
+int fuse_get_session_exit_fd(const struct fuse_session *se)
+{
+	return se->exit_fd;
 }
 
 __attribute__((no_sanitize_thread))
 void fuse_session_reset(struct fuse_session *se)
 {
+	// An application that uses the session again would see the old exit in exit_fd.
+	if (se->exit_fd != -1) {
+		uint64_t nr_exits;
+		ssize_t res = read(se->exit_fd, &nr_exits, sizeof(nr_exits));
+
+		(void)res;
+	}
+
 	se->mt_exited = false;
 	se->error = 0;
 	atomic_store(&fuse_exiting, false);

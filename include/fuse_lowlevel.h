@@ -606,7 +606,8 @@ struct fuse_lowlevel_ops {
 	 *
 	 * @param req request handle
 	 * @param ino the inode number
-	 * @param buf data to write
+	 * @param buf data to write, NULL for a zero-copy request, see
+	 *        fuse_req_get_zero_copy_index()
 	 * @param size number of bytes to write
 	 * @param off offset to write to
 	 * @param fi file information
@@ -1143,7 +1144,8 @@ struct fuse_lowlevel_ops {
 	 *
 	 * @param req request handle
 	 * @param ino the inode number
-	 * @param bufv buffer containing the data
+	 * @param bufv buffer containing the data, bufv->buf[0].mem is NULL for
+	 *        a zero-copy request, see fuse_req_get_zero_copy_index()
 	 * @param off offset to write to
 	 * @param fi file information
 	 */
@@ -2570,11 +2572,47 @@ bool fuse_req_is_uring(fuse_req_t req);
  * @param req the request
  * @param payload pointer to the payload
  * @param payload_sz size of the payload
- * @param mr  memory registration handle, currently unused
- * @return 0 on success, -errno on failure
+ * @param mem_handle receives the handle from alloc_payload_mem of
+ *        struct fuse_uring_app_ops or from struct fuse_uring_bufpool, NULL
+ *        without a handle; may be NULL
+ * @return 0 on success;
+ *         -EINVAL when @p req did not come through io-uring;
+ *         -ENODATA for a zero-copy request;
+ *         -ENOTSUP when libfuse is built without io-uring
  */
 int fuse_req_get_payload(fuse_req_t req, char **payload, size_t *payload_sz,
-			 void **mr);
+			 void **mem_handle);
+
+/**
+ * Get the fixed buffer index of a zero-copy READ or WRITE request.
+ *
+ * To handle the request:
+ *   1. Submit IORING_OP_READ_FIXED (for READ) or IORING_OP_WRITE_FIXED
+ *      (for WRITE) to the backend, with sqe->buf_index set to this index.
+ *   2. Wait for its CQE.
+ *   3. Call fuse_reply_buf(req, NULL, bytes_read) or
+ *      fuse_reply_write(req, bytes_written).
+ *
+ * Do not use the index after step 3, it then belongs to the next request.
+ * The write handler gets NULL as buf, the write_buf handler NULL as
+ * bufv->buf[0].mem.
+ *
+ * @param req the request
+ * @return the fixed buffer index, -1 if the request is not zero copy
+ */
+int fuse_req_get_zero_copy_index(fuse_req_t req);
+
+/**
+ * Get the ring entry that a request arrived on.
+ *
+ * It is the address the application passed to
+ * fuse_app_uring_register_entry(). The application can get its own struct
+ * around it with container_of().
+ *
+ * @param req the request passed to the handler
+ * @return the entry, NULL if the request arrived through /dev/fuse
+ */
+struct fuse_ring_ent *fuse_app_uring_get_entry(fuse_req_t req);
 
 #ifdef __cplusplus
 }

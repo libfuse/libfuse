@@ -114,8 +114,14 @@ struct fuse_file_info {
 	 */
 	uint32_t stream : 1;
 
+	/**
+	 * FOPEN_IO_URING_ZERO_COPY: READ/WRITE data only as fixed buffer,
+	 * no pointer. Ignored for now without fuse_uring_use_app_rings().
+	 */
+	uint32_t io_uring_zero_copy : 1;
+
 	/** Padding.  Reserved for future use*/
-	uint32_t padding : 21;
+	uint32_t padding : 20;
 	uint32_t padding2 : 32;
 	uint32_t padding3 : 32;
 

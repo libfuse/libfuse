@@ -10,6 +10,7 @@
 /cuse
 /cuse_client
 /passthrough_ll
+/passthrough_reactor_ll
 /notify_inval_inode
 /notify_inval_inode_fh
 /notify_store_retrieve

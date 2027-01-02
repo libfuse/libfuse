@@ -12,6 +12,7 @@
 #include "fuse.h"
 #include "fuse_kernel.h"
 #include "fuse_lowlevel.h"
+#include "fuse_uring.h"
 #include "util.h"
 
 #include <pthread.h>
@@ -96,6 +97,29 @@ struct fuse_session_uring {
 
 	struct fuse_ring_pool *pool;
 	_Atomic fuse_teardown_waiting_fn fsu_test_teardown_waiting;
+
+	/* Set by fuse_uring_use_app_rings(), all zero without it */
+	struct {
+		/* The fuse server creates the rings, libfuse starts no threads */
+		bool app_owned;
+
+		/* Callbacks of the fuse server, only get_sqe() is mandatory */
+		struct fuse_uring_app_ops app_ops;
+
+		/* fuse_session_new() userdata, lets app_ops find the server's data */
+		void *app_ctx;
+
+		/* Queues the fuse server has to set up: one per configured CPU */
+		unsigned int app_nr_queues;
+
+		/*
+		 * Returned by the queue setup functions if not 0:
+		 *   -EAGAIN  FUSE_INIT is not completed yet
+		 *   0        queues can be set up
+		 *   -ENODEV  io-uring is not available or was stopped
+		 */
+		_Atomic int app_queue_setup_status;
+	};
 };
 
 struct fuse_timeout_thread;
@@ -164,6 +188,7 @@ struct fuse_session {
 	pthread_t init_thread;
 	int init_error;
 	int init_wakeup_fd;
+	int exit_fd;
 
 	/*
 	 * auto_unmount fusermount3 comm socket; closing it triggers the unmount,
